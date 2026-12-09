@@ -1,6 +1,6 @@
-# Neuron IQ Streaming Server
+# IQ Agent Streaming Server
 
-IQ relays the output of a language model from your application backend to your users' browsers as it is generated. Your backend publishes each chunk of the answer to IQ, and every browser following that answer receives it at once, over Server-Sent Events. If a browser loses its connection, it reconnects and continues exactly where it left off, without missing or repeating anything.
+IQ-Stream relays the output of an AI agent from your application backend to your users' browsers as it is generated. Your backend publishes each chunk of the answer to IQ-Stream, and every browser following that answer receives it at once, over Server-Sent Events. If a browser loses its connection, it reconnects and continues exactly where it left off, without missing or repeating anything.
 
 This guide explains how to build the server, run it in each of its modes, connect your apps, and operate it. Client libraries and backends that integrate with IQ will find the wire protocol in [docs/transport-protocol.md](docs/transport-protocol.md).
 
