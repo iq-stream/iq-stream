@@ -25,16 +25,17 @@ The signing key never reaches the jobs that build and push, which run Docker's a
 
 ### Signing key
 
-CI signs each release with a cosign key kept in the secrets of the `release` environment. Without it, a version tag fails before anything is pushed. Create the key once, with [cosign](https://github.com/sigstore/cosign) installed and the GitHub CLI logged in as an admin of this repository, in a folder of this clone that only you can read and that is kept in memory, such as one linked to `/dev/shm`:
+CI signs each release with a cosign key kept in the secrets of the `release` environment. Without it, a version tag fails before anything is pushed. Create the key once, with [cosign](https://github.com/sigstore/cosign) installed and the GitHub CLI logged in as an admin of this repository, in a folder that only you can read and that is kept in memory, so the private key never touches the disk:
 
 ```bash
+cd "$(mktemp -d /dev/shm/cosign-XXXXXX)"
 cosign generate-key-pair
-gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key
-gh secret set COSIGN_PASSWORD --env release
+gh secret set COSIGN_PRIVATE_KEY --env release --repo neuron-core/iq-stream < cosign.key
+gh secret set COSIGN_PASSWORD --env release --repo neuron-core/iq-stream
 rm cosign.key
 ```
 
-`cosign generate-key-pair` asks for a password and writes `cosign.key` and `cosign.pub`, and the second `gh secret set` asks for the same password. Commit `cosign.pub`: users verify releases against it, and the release checks each signature against it before tagging.
+`cosign generate-key-pair` asks for a password twice and writes `cosign.key` and `cosign.pub`, and the second `gh secret set` asks for the same password once more: a typo there shows up only when the sign job fails. Move `cosign.pub` to the root of this clone, delete the folder, and commit `cosign.pub`: users verify releases against it, and the release checks each signature against it before tagging.
 
 The private key exists only in the secret. Each signature is also recorded in Sigstore's public transparency log. The key carries no identity, so the entry names neither this repository nor the workflow.
 

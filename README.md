@@ -14,7 +14,7 @@ cargo build --release
 
 The server is the single binary `target/release/iq-stream`. Copy it anywhere; it needs no other files. Support for Redis and SQL databases is included by default; `cargo build --release --no-default-features` builds a smaller binary without them, for setups that only use the single app of the environment.
 
-To run it in a container, see [Docker](#docker).
+Each release is also published as a Docker image: see [Docker](#docker).
 
 ## Run a first instance
 
@@ -313,7 +313,22 @@ A server keeps its streams in its own memory, so a stream's publish and its subs
 
 ## Docker
 
-Build the image from the [`Dockerfile`](Dockerfile): the server's binary on Google's [distroless](https://github.com/GoogleContainerTools/distroless) image of Debian 13, which holds glibc, the CA certificates and a few libraries the server does not load, but not even a shell. The server runs as its non-root user, uid 65532.
+Each release publishes the server's image for `linux/amd64` and `linux/arm64` to the GitHub Container Registry, as `ghcr.io/neuron-core/iq-stream`:
+
+```bash
+docker run -d --name iq-stream --restart unless-stopped --env-file .env -p 8080:8080 ghcr.io/neuron-core/iq-stream:1.0
+```
+
+| Tag | Points to |
+| --- | --- |
+| `1.0.0` | Exactly that release |
+| `1.0` | The newest `1.0.x` patch release |
+| `1` | The newest `1.x` release |
+| `latest` | The newest release, pre-releases excluded |
+
+Pin `1.0` to get patch releases on your next pull, or `1.0.0` to change versions only on purpose.
+
+The image is built from the [`Dockerfile`](Dockerfile): the server's binary on Google's [distroless](https://github.com/GoogleContainerTools/distroless) image of Debian 13, which holds glibc, the CA certificates and a few libraries the server does not load, but not even a shell. The server runs as its non-root user, uid 65532. To build it yourself:
 
 ```bash
 docker build -t iq-stream .
@@ -324,6 +339,39 @@ docker run -d --name iq-stream --restart unless-stopped --env-file .env -p 8080:
 - **Environment file:** Docker reads `--env-file` itself and takes everything after `=` literally, quotes included, so write the values there without quotes.
 - **Mounted files,** such as the certificate and key for [HTTPS in the server](#https-in-the-server), must be readable by uid 65532. Mount the directory that holds them, not the files: a file mounted on its own stays as it was when a renewal replaces it. For Let's Encrypt, whose `live/` links into `archive/`, mount `/etc/letsencrypt` whole (`-v /etc/letsencrypt:/etc/letsencrypt:ro`). `docker kill -s HUP iq-stream` makes the server read them again at once.
 - **Memory and CPUs:** give the container a memory limit (`--memory`): the server sizes the memory of its streams from it, and without one it assumes the whole machine (see **Capacity** in [Operate it](#operate-it)). It runs one worker thread per CPU of the container's limit (`--cpus`), or as many as `WORKERS` says (see [Worker threads](#worker-threads)).
+
+### Verifying the image
+
+Each release is signed, and carries an SBOM (SPDX) and a SLSA provenance record for every platform. Check the signature with [cosign](https://github.com/sigstore/cosign) against `cosign.pub`, at the root of this repository:
+
+```bash
+cosign verify --key cosign.pub ghcr.io/neuron-core/iq-stream:1.0.0
+```
+
+Each platform's image is signed too, so a single-platform copy verifies the same way. On a network without access to Sigstore's public transparency log, add `--insecure-ignore-tlog=true`. The signature is still checked against the key; only the log lookup is skipped.
+
+The SBOM lists the crates the server is built from, with their versions, and the packages of the Debian base. Read it, or the provenance, with Docker:
+
+```bash
+docker buildx imagetools inspect ghcr.io/neuron-core/iq-stream:1.0.0 --format '{{ json (index .SBOM "linux/amd64").SPDX }}' > iq-stream.spdx.json
+docker buildx imagetools inspect ghcr.io/neuron-core/iq-stream:1.0.0 --format '{{ json (index .Provenance "linux/amd64").SLSA }}'
+```
+
+To mirror the image into another registry, use [oras](https://oras.land): unlike `docker pull` and `docker push`, it copies the signatures, SBOM and provenance along with the image. The copy keeps the same digest, so it verifies with the same command:
+
+```bash
+oras cp -r ghcr.io/neuron-core/iq-stream:1.0.0 registry.example.com/iq-stream:1.0.0
+```
+
+For an air-gapped network, copy the image into a folder, carry the folder across, and push it from there:
+
+```bash
+oras cp -r ghcr.io/neuron-core/iq-stream:1.0.0 --to-oci-layout iq-stream:1.0.0
+```
+
+```bash
+oras cp -r --from-oci-layout iq-stream:1.0.0 registry.internal/iq-stream:1.0.0
+```
 
 ## Configuration reference
 
