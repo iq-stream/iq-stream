@@ -1,0 +1,128 @@
+# The benchmark's servers and load generator, on one Docker network. bench/run.js starts one server
+# at a time, so they never compete for the machine. Every server gets the same CPUs and memory:
+# SERVER_CPUSET and SERVER_MEMORY, which run.js sets from --cpus and --memory. The load generator
+# gets the remaining CPUs (LOADGEN_CPUSET), so it never steals CPU time from the server it measures.
+# Credentials are throwaway values shared with bench/loadgen/credentials.js.
+name: iq-bench
+
+x-server: &server
+  cpuset: ${SERVER_CPUSET:-0}
+  mem_limit: ${SERVER_MEMORY:-2g}
+  ulimits:
+    nofile: ${BENCH_NOFILE:-65536}
+
+x-mercure: &mercure
+  <<: *server
+  image: ${MERCURE_IMAGE:-dunglas/mercure:v1.1.6}
+  environment: &mercure-environment
+    SERVER_NAME: ':80'
+    MERCURE_TRUSTED_ISSUERS: https://bench.local
+    MERCURE_PUBLISHER_JWT_KEY: bench-mercure-publisher-key-0123456789abcdef
+    MERCURE_SUBSCRIBER_JWT_KEY: bench-mercure-subscriber-key-0123456789abcdef
+
+services:
+  # IQ: this repository's server, built from the working tree in release mode (servers/iq), which
+  # run.js rebuilds before every run. One process, with a worker thread per CPU of its cpuset. It
+  # batches each subscriber's events for 50 ms (the server's own default is 0), unless
+  # IQ_FLUSH_INTERVAL_MS says otherwise (0 sends each event at once).
+  iq:
+    <<: *server
+    container_name: iq-bench-iq
+    image: iq-bench/iq
+    build:
+      context: ..
+      dockerfile: bench/servers/iq/Dockerfile
+    environment:
+      APP_KEY: bench-app
+      APP_SECRET: bench-app-secret-0123456789abcdef0123456789
+      FLUSH_INTERVAL_MS: ${IQ_FLUSH_INTERVAL_MS:-50}
+
+  # Mercure's official image with the local transport: updates are relayed and forgotten, so a
+  # reconnecting browser gets nothing it missed. Mercure's fastest setting.
+  mercure:
+    <<: *mercure
+    container_name: iq-bench-mercure
+    environment:
+      <<: *mercure-environment
+      MERCURE_EXTRA_DIRECTIVES: transport local
+
+  # The same image with its default transport, Bolt, which also writes every update to a database
+  # file, so a reconnecting browser gets what it missed: the job IQ does with its in-memory frames.
+  mercure-bolt:
+    <<: *mercure
+    container_name: iq-bench-mercure-bolt
+
+  # Laravel Reverb in a fresh Laravel app, with ext-uv and OPcache JIT (see servers/reverb).
+  reverb:
+    <<: *server
+    container_name: iq-bench-reverb
+    image: iq-bench/reverb
+    build:
+      context: ./servers/reverb
+      target: reverb
+    environment: &reverb-environment
+      APP_ENV: production
+      APP_DEBUG: 'false'
+      APP_KEY: base64:YmVuY2gtYXBwLWtleS0wMTIzNDU2Nzg5YWJjZGVmMDE=
+      # Reverb polls the cache for restart signals; the fresh app's default, SQLite, has no database file.
+      CACHE_STORE: file
+      REVERB_APP_ID: bench
+      REVERB_APP_KEY: bench-key
+      REVERB_APP_SECRET: bench-pusher-secret-0123456789abcdef
+      REVERB_SERVER_HOST: 0.0.0.0
+      REVERB_SERVER_PORT: '8080'
+
+  # Reverb scaled out on the server's CPUs, for runs on more than one: a Reverb process per CPU on
+  # one port, and Redis in the same container relaying events between them, so that the container's
+  # CPU and memory are the whole setup's (see servers/reverb/scaled.sh).
+  reverb-scaled:
+    <<: *server
+    container_name: iq-bench-reverb-scaled
+    image: iq-bench/reverb-scaled
+    build:
+      context: ./servers/reverb
+      target: scaled
+    environment:
+      <<: *reverb-environment
+      REVERB_SCALING_ENABLED: 'true'
+      REDIS_HOST: 127.0.0.1
+
+  # Soketi's official image, latest release.
+  soketi:
+    <<: *server
+    container_name: iq-bench-soketi
+    image: ${SOKETI_IMAGE:-quay.io/soketi/soketi:1.6-16-debian}
+    environment: &soketi-environment
+      SOKETI_DEFAULT_APP_ID: bench
+      SOKETI_DEFAULT_APP_KEY: bench-key
+      SOKETI_DEFAULT_APP_SECRET: bench-pusher-secret-0123456789abcdef
+
+  # Soketi scaled out the same way: a Soketi process per CPU, and its Redis adapter relaying events
+  # between them through Redis in the same container (see servers/soketi/scaled.sh).
+  soketi-scaled:
+    <<: *server
+    container_name: iq-bench-soketi-scaled
+    image: iq-bench/soketi-scaled
+    build:
+      context: ./servers/soketi
+      args:
+        SOKETI_IMAGE: ${SOKETI_IMAGE:-quay.io/soketi/soketi:1.6-16-debian}
+    environment:
+      <<: *soketi-environment
+      SOKETI_ADAPTER_DRIVER: redis
+      SOKETI_DB_REDIS_HOST: 127.0.0.1
+
+  loadgen:
+    image: node:26-alpine
+    cpuset: ${LOADGEN_CPUSET:-1-3}
+    working_dir: /loadgen
+    volumes:
+      - ./loadgen:/loadgen:ro
+    entrypoint: [node, main.js]
+    ulimits:
+      nofile: ${BENCH_NOFILE:-65536}
+    sysctls:
+      # Every IQ and Mercure answer opens new connections, and Soketi closes its HTTP API
+      # connection after each request: thousands of client ports per second.
+      net.ipv4.ip_local_port_range: 1024 65535
+      net.ipv4.tcp_tw_reuse: 1

@@ -1,0 +1,7 @@
+# The image needs only Cargo.toml, Cargo.lock, src/ and LICENSE (see Dockerfile). Allow-listing
+# them keeps .env, .git, target/ and everything else out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!LICENSE

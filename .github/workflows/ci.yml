@@ -1,0 +1,414 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    # A version tag (1.2.3, or v1.2.3) runs every check below, then builds each platform's image
+    # (build-amd64, build-arm64), joins them in one image (publish), signs it (sign) and tags it (tag).
+    tags: ['[0-9]+.[0-9]+.[0-9]+*', 'v[0-9]+.[0-9]+.[0-9]+*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The published image, named here rather than taken from the repository's name, so that renaming
+  # the repository does not move it.
+  IMAGE: ghcr.io/neuron-core/iq-stream
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  lint:
+    name: Clippy and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Redis and the database are optional features: the server must build without them.
+      - run: cargo clippy --lib --bins --no-default-features --locked -- -D warnings
+      - run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    # The app store tests run against these instead of starting local servers.
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 3s --health-retries 20
+    env:
+      IQ_TEST_REDIS_URL: redis://localhost:6379
+      IQ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The rust-version of Cargo.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --lib --bins --locked
+
+  advisories:
+    name: Security advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
+  # The jobs below build, publish and sign the image. Each of their actions is pinned to a commit,
+  # with its version in a comment that Dependabot keeps up to date: a version tag can be moved to
+  # other code, as trivy-action's were in March 2026 (CVE-2026-33634). Their checkouts keep no
+  # token in .git/config, since no step pushes to the repository.
+
+  # The image a version tag publishes (the build jobs), on amd64. The docker-arm64 job runs the
+  # same steps on arm64, and the build jobs run its boot check again on the images they push: hence
+  # the anchors (&) here, which they repeat with aliases (*).
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: &boot-check-env
+      APP_SECRET: ci-app-secret-0123456789abcdef0123
+    steps: &docker-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t iq-stream:ci .
+      - &boots-and-drains
+        name: Boots, reports healthy and drains on SIGTERM
+        # Runs up to its first failing command, and prints the container's log when one fails (see
+        # .github/boot-check.sh).
+        run: |
+          check() {
+            docker run -d --name iq -p 8080:8080 -e APP_KEY=ci-app -e APP_SECRET iq-stream:ci
+            for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 1; done
+            # Plain grep reads to the end: with -q it could exit early and fail curl under pipefail.
+            curl -fsS http://127.0.0.1:8080/healthz | grep '"status":"ok"'
+            # An app's counters take its health key, derived from its secret as the README shows; the
+            # secret itself is refused.
+            HEALTH_KEY=$(printf healthz | openssl dgst -sha256 -hmac "$APP_SECRET" -binary | base64 | tr '+/' '-_' | tr -d '=')
+            curl -fsS -u "ci-app:$HEALTH_KEY" http://127.0.0.1:8080/healthz | grep '"app":"ci-app"'
+            test "$(curl -s -o /dev/null -w '%{http_code}' -u "ci-app:$APP_SECRET" http://127.0.0.1:8080/healthz)" = 401
+            docker logs iq | grep '"message":"listening"'
+            docker stop -t 35 iq
+            docker logs iq
+            test "$(docker inspect iq --format '{{.State.ExitCode}}')" = 0
+          }
+          . .github/boot-check.sh
+          boot_check iq check
+      # cargo-auditable writes this section (see Dockerfile): the SBOM and the scan below read the
+      # crates the server is built from there, and without it would see only Debian's packages.
+      - name: The binary lists the crates it is built from
+        run: |
+          docker create --name iq-binary iq-stream:ci
+          docker cp iq-binary:/usr/local/bin/iq-stream .
+          objdump -h iq-stream | grep -F .dep-v0
+      # Fails on HIGH and CRITICAL vulnerabilities that already have a fix upstream, in Debian's
+      # packages or in the crates. To accept one on purpose, list its ID with the reason in
+      # .trivyignore. This job holds no secrets and only a read-only token, so even a compromised
+      # scanner could not publish anything.
+      - name: No HIGH or CRITICAL vulnerability with a known fix
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: iq-stream:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  # The same image and checks on arm64 hardware, as Graviton servers run it, on every push: an
+  # image that only arm64 breaks is caught here, not when a release builds it. No emulator runs.
+  docker-arm64:
+    name: Docker image (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env: *boot-check-env
+    steps: *docker-steps
+
+  # The binary, and so the SBOM, carries Cargo.toml's version: a tag that names another one would
+  # publish an image whose contents say otherwise.
+  version:
+    name: The tag is Cargo.toml's version
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "iq-stream") | .version')
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::The tag $TAG is not Cargo.toml's version, $version. See Releasing in CONTRIBUTING.md"
+            exit 1
+          fi
+
+  # The signing key is named only in the signing-key and sign jobs, which run no third-party code
+  # but cosign's installer. A runner holds every secret its job names, where any step of that job
+  # could read it, so the key must never be named in the build or publish jobs, which run Docker's
+  # actions.
+
+  # Checked before anything is pushed, so a missing key cannot leave an unsigned release behind.
+  signing-key:
+    name: The signing key is configured
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+        run: |
+          if [ -z "$COSIGN_PRIVATE_KEY" ]; then
+            echo "::error::The COSIGN_PRIVATE_KEY secret is missing. See Releasing in CONTRIBUTING.md"
+            exit 1
+          fi
+
+  # Each platform's image is built and checked on a runner of that platform, amd64 here and arm64
+  # in the build-arm64 job, which repeats these steps with an alias (*): no emulator runs, and the
+  # arm64 image boots on arm64 as Graviton runs it. Each image is pushed by its digest alone, and the
+  # publish job joins the two.
+  build-amd64:
+    name: Build and check the amd64 image
+    # Version tags only, and only once every check above has passed.
+    if: github.ref_type == 'tag'
+    needs: [fmt, lint, test, msrv, advisories, docker, docker-arm64, version, signing-key]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env: *boot-check-env
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps: &build-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Built and loaded first, and the docker job's boot check runs on it before anything is pushed:
+      # a failed check ends the release with nothing tagged or signed. The build that pushes then
+      # takes its layers from this builder's cache, so the image it pushes is the one checked here.
+      - name: Build the image to check it
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+          load: true
+          # Only checked, never pushed: the build that pushes records the provenance.
+          provenance: false
+          # The check runs iq-stream:ci, as in the docker job.
+          tags: iq-stream:ci
+      - *boots-and-drains
+      - &login
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - &metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          # 1.2.3 → 1.2.3, 1.2, 1 and latest. A 0.x release skips the major tag, and a pre-release
+          # (1.3.0-rc.1) gets only its own tag, never latest. A v prefix changes nothing.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref_name, '0.') && !startsWith(github.ref_name, 'v0.') }}
+        env:
+          # GHCR reads the description and source link from the multi-platform index, which the
+          # publish job annotates; each image is annotated too.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+      # Pushed by its digest only, with no tag: the publish job joins this image and the other
+      # platform's in one index.
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # An SPDX SBOM and a full SLSA provenance record, stored with the image.
+          sbom: true
+          provenance: mode=max
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+
+  build-arm64:
+    name: Build and check the arm64 image
+    if: github.ref_type == 'tag'
+    needs: [fmt, lint, test, msrv, advisories, docker, docker-arm64, version, signing-key]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env: *boot-check-env
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps: *build-steps
+
+  # Joins the two images in one multi-platform index, pushed by its digest alone, as IMAGE: the sign
+  # job signs that digest, and only then does the tag job add the tags.
+  publish:
+    name: Publish the image to GHCR
+    needs: [build-amd64, build-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - *login
+      - *metadata
+      # imagetools pushes an index only under a tag, and no tag may move before the sign job: so it
+      # only writes the index here (--dry-run), with the index's own annotations, and the index goes
+      # to the registry by its digest, through the registry's API. The images it lists, each with its
+      # SBOM and provenance, are the ones the build jobs pushed.
+      - id: index
+        name: Join the two images in one index, pushed by its digest
+        env:
+          AMD64: ${{ needs.build-amd64.outputs.digest }}
+          ARM64: ${{ needs.build-arm64.outputs.digest }}
+          ANNOTATIONS: ${{ steps.meta.outputs.annotations }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          # The metadata step's index annotations, whether it lists them as index: or manifest,index:.
+          mapfile -t annotations < <(printf '%s\n' "$ANNOTATIONS" | sed -nE 's/^([a-z-]+,)*index(,[a-z-]+)*:/index:/p')
+          docker buildx imagetools create --dry-run "${annotations[@]/#/--annotation=}" \
+            "$IMAGE@$AMD64" "$IMAGE@$ARM64" > index.json
+          digest="sha256:$(sha256sum index.json | cut -d ' ' -f 1)"
+          repository=${IMAGE#ghcr.io/}
+          # The credentials reach curl on its standard input (-K -), from printf, a shell builtin, so no
+          # command line holds them; --fail-with-body keeps GHCR's own error in the log.
+          token=$(printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | curl --fail-with-body -sS -K - \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$repository:pull,push" | jq -er .token)
+          printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --fail-with-body -sS -K - -X PUT \
+            -H "Content-Type: $(jq -r .mediaType index.json)" \
+            --data-binary @index.json "https://ghcr.io/v2/$repository/manifests/$digest"
+          # The registry holds it under that digest, with an image for each platform.
+          docker buildx imagetools inspect --raw "$IMAGE@$digest" \
+            | jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  sign:
+    name: Sign the image
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      # The only action in this job, so the only code besides cosign that runs next to the key.
+      - &cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          # The cosign that signs, named here: left to the installer's default, it would change with
+          # the pin above, unseen in the diff. Dependabot doesn't update it, so read each installer
+          # bump's release notes and move it on purpose.
+          cosign-release: v3.1.4
+      # cosign pushes the signature with Docker's registry credentials.
+      - &docker-login
+        name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # Signs the multi-platform index and, with --recursive, each image in it, so the signature still
+      # verifies when a user mirrors a single platform. Signing the index also covers the SBOM and
+      # provenance it lists. Users verify against cosign.pub ("Verifying the image" in the README).
+      - name: Sign the image
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: cosign sign --yes --recursive --key env://COSIGN_PRIVATE_KEY "$IMAGE@$DIGEST"
+
+  # Last, so every tag a user can pull is signed. If signing fails, no tag moves: re-run the
+  # failed jobs once the cause is fixed.
+  tag:
+    name: Tag the signed image
+    needs: [publish, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # For cosign.pub.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *cosign
+      - *docker-login
+      # As users check it, against the cosign.pub they read: a key that does not match it, or no
+      # cosign.pub at all, fails here, before any tag moves.
+      - name: The signature verifies against cosign.pub
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: cosign verify --key cosign.pub "$IMAGE@$DIGEST" > /dev/null
+      # From one source and with no annotation, imagetools pushes the index unchanged under each tag,
+      # so every tag points at the digest the sign job signed. The loop after it checks that.
+      - name: Tag the image
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          TAGS: ${{ needs.publish.outputs.tags }}
+        run: |
+          mapfile -t tags < <(printf '%s\n' "$TAGS" | grep .)
+          if [ "${#tags[@]}" = 0 ]; then
+            echo "::error::$GITHUB_REF_NAME gave no image tag: is it a version (1.2.3)?"
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]/#/--tag=}" "$IMAGE@$DIGEST"
+          for tag in "${tags[@]}"; do
+            tagged=$(docker buildx imagetools inspect "$tag" --format '{{ .Manifest.Digest }}')
+            if [ "$tagged" != "$DIGEST" ]; then
+              echo "::error::$tag points at $tagged, not the signed $DIGEST"
+              exit 1
+            fi
+          done

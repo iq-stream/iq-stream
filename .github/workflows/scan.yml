@@ -1,0 +1,38 @@
+name: Scan the published image
+
+# CI scans every build before it is published, but new vulnerabilities are disclosed after a release
+# ships. This rescans the newest release every Monday; a failure means a fix exists upstream, in
+# Debian's packages or in a crate, so cut a patch release. GitHub emails whoever last edited the
+# schedule below.
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  scan:
+    name: Newest release has no fixable HIGH or CRITICAL vulnerability
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # For .trivyignore, the same accepted findings as in CI.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Every action is pinned to a commit, for the reason given in ci.yml.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          # ci.yml's IMAGE.
+          image-ref: ghcr.io/neuron-core/iq-stream:latest
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'

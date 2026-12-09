@@ -1,0 +1,11 @@
+# Vulnerabilities accepted on purpose. CI and the weekly scan both skip the IDs listed here.
+# One ID per line, with the reason (and when to look again) on the line above, for example:
+#
+# Only reachable through the HTTP client, which the server never uses. Review on 2027-01-01.
+# CVE-2026-00000
+
+# OpenSSL's QUIC code, in the distroless base image's libssl3t64 3.5.9; Debian fixed both in
+# 3.5.10. The server never loads libssl: its TLS is rustls, and the binary links only libc, libm
+# and libgcc_s. Remove both once gcr.io/distroless/cc-debian13 ships 3.5.10. Review on 2026-12-18.
+CVE-2026-107494
+CVE-2026-124709
