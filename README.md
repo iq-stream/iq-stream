@@ -1,4 +1,4 @@
-# IQ Agent Streaming Server
+# IQ-Stream - Agent Streaming Server
 
 IQ-Stream relays the output of an AI agent from your application backend to your users' browsers as it is generated. Your backend publishes each chunk of the answer to IQ-Stream, and every browser following that answer receives it at once, over Server-Sent Events. If a browser loses its connection, it reconnects and continues exactly where it left off, without missing or repeating anything.
 
