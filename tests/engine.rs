@@ -314,6 +314,25 @@ async fn an_unknown_stream_resumed_from_a_data_id_is_gone() {
     );
 }
 
+// Review finding: an id the server cannot read counts as no id, so a subscriber sending one is
+// sent again the frames it already has, where a publisher gets 400 invalid_last_event_id. One
+// digit decides: 16 nines replay the stream, 15 are another stream's id.
+#[tokio::test(start_paused = true)]
+async fn an_id_the_server_cannot_read_replays_a_running_stream_from_its_first_frame() {
+    let registry = Registry::new(config());
+    let mut publisher = publish(&registry, "s", None).unwrap();
+    publisher.push(&data(&["a", "b"]));
+    let replay = [RETRY, &frame(1, "a"), &frame(2, "b")].concat();
+    for unreadable in ["abc", "-1", "+1", " 1", "1.5", "9999999999999999"] {
+        let mut body = events(subscribe(&registry, "s", Some(unreadable)));
+        assert_eq!(next(&mut body), replay, "{unreadable:?}");
+    }
+    assert_eq!(
+        received(&registry, "s", Some("999999999999999")),
+        [RETRY, &gone(UNKNOWN)].concat()
+    );
+}
+
 // Delivery.
 
 #[tokio::test(start_paused = true)]

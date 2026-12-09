@@ -610,4 +610,20 @@ mod tests {
         }
         assert!(cache.entries.lock().map.len() <= MAX_CACHED);
     }
+
+    // Review finding: a prune forgets answers, never the keys the store confirmed, and nothing
+    // else bounds them: they stay until the store answers unknown for them, however many.
+    #[tokio::test(start_paused = true)]
+    async fn the_keys_the_store_confirmed_are_kept_when_their_answers_are_forgotten() {
+        let cache = cache(&Arc::new(Store::default()));
+        for n in 0..MAX_CACHED {
+            assert!(cache.find(&format!("real-{n}")).await.unwrap().is_some());
+        }
+        // Past the stale time, the next new answer makes the cache forget all of these.
+        tokio::time::sleep(Duration::from_secs(361)).await;
+        assert!(cache.find("real-new").await.unwrap().is_some());
+        let entries = cache.entries.lock();
+        assert_eq!(entries.map.len(), 1);
+        assert_eq!(entries.confirmed.len(), MAX_CACHED + 1);
+    }
 }

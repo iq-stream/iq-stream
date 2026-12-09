@@ -217,6 +217,32 @@ async fn database_null_limit_keeps_the_setting() {
     assert_eq!(admitted(addr, "db-null-limit", STRONG).await.0, 2);
 }
 
+// Review finding: a limit the server can read neither as an integer nor as text is dropped
+// without a word, so the app runs on the server's setting in place of the limit meant for it.
+#[tokio::test]
+async fn database_limit_in_a_float_or_boolean_column_is_ignored() {
+    let Some(url) = database().await else { return };
+    sql(
+        url,
+        apps_table("iq_test_float_limit_apps", "db-float-limit", "1"),
+    )
+    .await;
+    for column_type in ["double precision", "real", "boolean"] {
+        let query = format!(
+            "SELECT secret, max_subscribers_per_stream::{column_type} FROM iq_test_float_limit_apps WHERE name = $1"
+        );
+        let addr = server(&[
+            ("APPS_REPOSITORY", "database"),
+            ("APPS_DATABASE_URL", url),
+            ("APPS_DATABASE_QUERY", &query),
+            ("MAX_SUBSCRIBERS_PER_STREAM", "2"),
+        ])
+        .await;
+        let (count, _) = admitted(addr, "db-float-limit", STRONG).await;
+        assert_eq!(count, 2, "{column_type}");
+    }
+}
+
 #[tokio::test]
 async fn database_query_on_a_wrong_table_or_column_stops_startup() {
     let Some(url) = database().await else { return };
@@ -232,6 +258,59 @@ async fn database_query_on_a_wrong_table_or_column_stops_startup() {
         let error = startup_error(&settings).await;
         assert!(error.contains("APPS_DATABASE_QUERY"), "{error}");
     }
+}
+
+// Review finding: the startup check asks for a key no app has, so it never reads a row. A column
+// the server cannot read passes it, and every app the store knows then gets 503.
+#[tokio::test]
+async fn database_column_the_server_cannot_read_passes_startup_then_gets_known_apps_503() {
+    let Some(url) = database().await else { return };
+    sql(
+        url,
+        apps_table("iq_test_unreadable_apps", "db-unreadable", "1"),
+    )
+    .await;
+    for column in ["max_subscribers_per_stream::numeric", "now() AS created_at"] {
+        let query = format!("SELECT secret, {column} FROM iq_test_unreadable_apps WHERE name = $1");
+        let addr = server(&[
+            ("APPS_REPOSITORY", "database"),
+            ("APPS_DATABASE_URL", url),
+            ("APPS_DATABASE_QUERY", &query),
+        ])
+        .await;
+        let known = publish_status(addr, "db-unreadable", STRONG).await;
+        assert_eq!(known, 503, "{column}");
+        let unknown = publish_status(addr, "db-never-stored", STRONG).await;
+        assert_eq!(unknown, 401, "{column}");
+    }
+}
+
+// Review finding: the server tells apps apart by the exact key a token carries, while a store may
+// match keys loosely, as MySQL's default collation does. Each spelling of one key is then an app
+// of its own, with limits of its own.
+#[tokio::test]
+async fn a_store_matching_keys_loosely_gives_each_spelling_of_a_key_limits_of_its_own() {
+    let Some(url) = database().await else { return };
+    sql(url, apps_table("iq_test_loose_apps", "db-loose", "NULL")).await;
+    let addr = server(&[
+        ("APPS_REPOSITORY", "database"),
+        ("APPS_DATABASE_URL", url),
+        (
+            "APPS_DATABASE_QUERY",
+            "SELECT secret FROM iq_test_loose_apps WHERE lower(name) = lower($1)",
+        ),
+        ("MAX_STREAMS_PER_APP", "1"),
+    ])
+    .await;
+    let mut statuses = Vec::new();
+    for app in ["db-loose", "db-loose", "DB-LOOSE", "Db-Loose"] {
+        let id = new_stream_id();
+        let token = token_for(Scope::Publish, app, STRONG, &id);
+        // No close line: the stream goes on running, and holds its app's only slot.
+        let response = send(addr, publish(&id, &token, "", "{\"data\":\"hi\"}\n")).await;
+        statuses.push(response[9..12].to_owned());
+    }
+    assert_eq!(statuses, ["200", "429", "200", "200"]);
 }
 
 #[tokio::test]
