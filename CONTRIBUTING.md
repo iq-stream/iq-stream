@@ -31,7 +31,7 @@ CI signs each release with a cosign key kept in this repository's Actions secret
 GITHUB_TOKEN=$(gh auth token) cosign generate-key-pair github://neuron-core/iq-stream
 ```
 
-The command asks for a password. It stores the private key and the password as the `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets (plus `COSIGN_PUBLIC_KEY`), and writes `cosign.pub` to the current directory. Commit `cosign.pub`: users verify releases against it ([Verifying the image](README.md#verifying-the-image) in the README), and the release checks each signature against it before tagging.
+The command asks for a password. It stores the private key and the password as the `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets (plus `COSIGN_PUBLIC_KEY`), and writes `cosign.pub` to the current directory. Commit `cosign.pub`: users verify releases against it, and the release checks each signature against it before tagging.
 
 The private key exists only in the secret. Each signature is also recorded in Sigstore's public transparency log. The key carries no identity, so the entry names neither this repository nor the workflow.
 
