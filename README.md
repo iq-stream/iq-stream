@@ -167,11 +167,13 @@ APPS_REPOSITORY=database APPS_DATABASE_URL='postgres://iq:password@db.internal:5
 CREATE TABLE iq_apps (app_key VARCHAR(256) PRIMARY KEY, app_secret VARCHAR(256) NOT NULL);
 ```
 
-The scheme chooses the engine: `postgres://` or `mysql://`. TLS options go in the URL as each engine names them: `sslmode=verify-full` for PostgreSQL, `ssl-mode=VERIFY_IDENTITY` for MySQL. To use a table of your own, set the query; it takes the app key and returns the secret in its first column:
+The scheme chooses the engine: `postgres://` or `mysql://`. TLS options go in the URL as each engine names them: `sslmode=verify-full` for PostgreSQL, `ssl-mode=VERIFY_IDENTITY` for MySQL. To use a table of your own, set the query; it takes the app key and returns the secret in its first column, then the key it matched as `app_key`:
 
 ```bash
-APPS_DATABASE_QUERY='SELECT secret FROM tenants WHERE stream_key = $1 AND active'   # ? in place of $1 on MySQL
+APPS_DATABASE_QUERY='SELECT secret, stream_key AS app_key FROM tenants WHERE stream_key = $1 AND active'   # ? in place of $1 on MySQL
 ```
+
+A database may match keys more loosely than the server tells apps apart: MySQL compares text without regard to case by default, so the key `MY-APP` also finds `my-app`, which would then run as a second app with limits of its own. Given `app_key`, the server answers `401` to any key but the one stored; without it, whatever the query matches is the app. The query's columns are integers (`SMALLINT`, `INT`, `BIGINT`) or text: the server does not start with a column of a type it cannot read, such as a date, a `DECIMAL` or MySQL's `TINYINT`.
 
 ### Checks and caching
 
@@ -199,7 +201,7 @@ The [limit settings](#limits) apply to every app, unless its store gives it valu
 In Redis, set `APPS_REDIS_LIMITS_PREFIX=iq:limits:` and keep each app's limits in the hash `iq:limits:<app key>`: `HSET iq:limits:my-app max_streams 100`. In a database, return them as columns after the secret, named after the limit; `NULL` keeps the setting:
 
 ```bash
-APPS_DATABASE_QUERY='SELECT app_secret, max_streams, max_stream_duration_ms FROM iq_apps WHERE app_key = $1'
+APPS_DATABASE_QUERY='SELECT app_secret, app_key, max_streams, max_stream_duration_ms FROM iq_apps WHERE app_key = $1'
 ```
 
 A limit's change reaches new streams within `APPS_CACHE_TTL_MS`; running streams keep the limits they started with. A `max_streams` of `0` lifts the app's limit on streams, leaving only `MAX_STREAMS`. Any other value that is not a positive integer gets the app's requests `503`, rather than running them without the limit meant for them, and logs `app_limits_invalid`; its stats on `/healthz` still answer.
@@ -404,7 +406,7 @@ oras cp -r --from-oci-layout iq-stream:1.0.0 registry.internal/iq-stream:1.0.0
 | `APPS_REDIS_HASH` | none | One hash holding every app instead |
 | `APPS_REDIS_LIMITS_PREFIX` | none | Prefix of each app's limits hash |
 | `APPS_DATABASE_URL` | none | `postgres://…` or `mysql://…` |
-| `APPS_DATABASE_QUERY` | `SELECT app_secret FROM iq_apps WHERE app_key = $1` | `?` in place of `$1` on MySQL |
+| `APPS_DATABASE_QUERY` | `SELECT app_secret, app_key FROM iq_apps WHERE app_key = $1` | `?` in place of `$1` on MySQL |
 | `APPS_CACHE_TTL_MS` | `60000` | How long an answer is cached; `0` asks the store every time, four requests at a time |
 | `APPS_CACHE_STALE_MS` | `300000` | How much longer a known app's answer serves while refreshed, or while the store fails |
 | `APPS_UNKNOWN_KEY_LOOKUPS_PER_S` | `100` | Lookups per second of app keys the store has not confirmed, in bursts of ten seconds' worth; `0` lifts the limit |

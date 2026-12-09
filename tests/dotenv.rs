@@ -85,7 +85,7 @@ fn the_example_file_loads_and_its_placeholder_secret_stops_the_server() {
         .filter_map(|line| line.strip_prefix("# ")?.split_once('='))
         .filter(|(name, _)| variable(name))
         .collect();
-    let query = "'SELECT app_secret FROM iq_apps WHERE app_key = $1'";
+    let query = "'SELECT app_secret, app_key FROM iq_apps WHERE app_key = $1'";
     assert!(examples.contains(&("APPS_DATABASE_QUERY", query)));
     for (name, value) in examples {
         let line = format!("{name}={value}");

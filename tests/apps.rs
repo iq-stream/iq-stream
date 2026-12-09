@@ -217,10 +217,9 @@ async fn database_null_limit_keeps_the_setting() {
     assert_eq!(admitted(addr, "db-null-limit", STRONG).await.0, 2);
 }
 
-// Review finding: a limit the server can read neither as an integer nor as text is dropped
-// without a word, so the app runs on the server's setting in place of the limit meant for it.
 #[tokio::test]
-async fn database_limit_in_a_float_or_boolean_column_is_ignored() {
+async fn database_float_or_boolean_column_is_unavailable_as_a_limit_and_ignored_under_another_name()
+{
     let Some(url) = database().await else { return };
     sql(
         url,
@@ -228,18 +227,19 @@ async fn database_limit_in_a_float_or_boolean_column_is_ignored() {
     )
     .await;
     for column_type in ["double precision", "real", "boolean"] {
-        let query = format!(
-            "SELECT secret, max_subscribers_per_stream::{column_type} FROM iq_test_float_limit_apps WHERE name = $1"
-        );
-        let addr = server(&[
-            ("APPS_REPOSITORY", "database"),
-            ("APPS_DATABASE_URL", url),
-            ("APPS_DATABASE_QUERY", &query),
-            ("MAX_SUBSCRIBERS_PER_STREAM", "2"),
-        ])
-        .await;
-        let (count, _) = admitted(addr, "db-float-limit", STRONG).await;
-        assert_eq!(count, 2, "{column_type}");
+        for (name, status) in [("max_subscribers_per_stream", 503), ("anything_else", 200)] {
+            let query = format!(
+                "SELECT secret, max_subscribers_per_stream::{column_type} AS {name} FROM iq_test_float_limit_apps WHERE name = $1"
+            );
+            let addr = server(&[
+                ("APPS_REPOSITORY", "database"),
+                ("APPS_DATABASE_URL", url),
+                ("APPS_DATABASE_QUERY", &query),
+            ])
+            .await;
+            let published = publish_status(addr, "db-float-limit", STRONG).await;
+            assert_eq!(published, status, "{column_type} as {name}");
+        }
     }
 }
 
@@ -249,6 +249,9 @@ async fn database_query_on_a_wrong_table_or_column_stops_startup() {
     for query in [
         "SELECT app_secret FROM no_such_table WHERE app_key = $1",
         "SELECT no_such_column FROM iq_apps WHERE app_key = $1",
+        // Columns of types the driver does not read: no app's row could be read.
+        "SELECT app_secret, now() FROM iq_apps WHERE app_key = $1",
+        "SELECT app_secret, 1.5 AS max_streams FROM iq_apps WHERE app_key = $1",
     ] {
         let settings = [
             ("APPS_REPOSITORY", "database"),
@@ -260,36 +263,30 @@ async fn database_query_on_a_wrong_table_or_column_stops_startup() {
     }
 }
 
-// Review finding: the startup check asks for a key no app has, so it never reads a row. A column
-// the server cannot read passes it, and every app the store knows then gets 503.
+// The driver cannot describe a key compared with a char(n) column, which is no reason to refuse a
+// query whose rows it reads.
 #[tokio::test]
-async fn database_column_the_server_cannot_read_passes_startup_then_gets_known_apps_503() {
+async fn database_key_in_a_char_column_starts_and_is_found() {
     let Some(url) = database().await else { return };
-    sql(
-        url,
-        apps_table("iq_test_unreadable_apps", "db-unreadable", "1"),
-    )
+    let table = apps_table("iq_test_char_key_apps", "db-char-key", "NULL");
+    let retyped = "ALTER TABLE iq_test_char_key_apps ALTER COLUMN name TYPE char(16)";
+    sql(url, format!("{table}; {retyped}")).await;
+    let addr = server(&[
+        ("APPS_REPOSITORY", "database"),
+        ("APPS_DATABASE_URL", url),
+        (
+            "APPS_DATABASE_QUERY",
+            "SELECT secret FROM iq_test_char_key_apps WHERE name = $1",
+        ),
+    ])
     .await;
-    for column in ["max_subscribers_per_stream::numeric", "now() AS created_at"] {
-        let query = format!("SELECT secret, {column} FROM iq_test_unreadable_apps WHERE name = $1");
-        let addr = server(&[
-            ("APPS_REPOSITORY", "database"),
-            ("APPS_DATABASE_URL", url),
-            ("APPS_DATABASE_QUERY", &query),
-        ])
-        .await;
-        let known = publish_status(addr, "db-unreadable", STRONG).await;
-        assert_eq!(known, 503, "{column}");
-        let unknown = publish_status(addr, "db-never-stored", STRONG).await;
-        assert_eq!(unknown, 401, "{column}");
-    }
+    assert_eq!(publish_status(addr, "db-char-key", STRONG).await, 200);
 }
 
-// Review finding: the server tells apps apart by the exact key a token carries, while a store may
-// match keys loosely, as MySQL's default collation does. Each spelling of one key is then an app
-// of its own, with limits of its own.
+// A database may match keys more loosely than the server tells apps apart, as MySQL's default
+// collation does: each spelling of a key would be an app of its own, with limits of its own.
 #[tokio::test]
-async fn a_store_matching_keys_loosely_gives_each_spelling_of_a_key_limits_of_its_own() {
+async fn database_key_matched_loosely_is_unknown_when_the_query_returns_the_stored_key() {
     let Some(url) = database().await else { return };
     sql(url, apps_table("iq_test_loose_apps", "db-loose", "NULL")).await;
     let addr = server(&[
@@ -297,20 +294,15 @@ async fn a_store_matching_keys_loosely_gives_each_spelling_of_a_key_limits_of_it
         ("APPS_DATABASE_URL", url),
         (
             "APPS_DATABASE_QUERY",
-            "SELECT secret FROM iq_test_loose_apps WHERE lower(name) = lower($1)",
+            "SELECT secret, name AS app_key FROM iq_test_loose_apps WHERE lower(name) = lower($1)",
         ),
-        ("MAX_STREAMS_PER_APP", "1"),
     ])
     .await;
-    let mut statuses = Vec::new();
-    for app in ["db-loose", "db-loose", "DB-LOOSE", "Db-Loose"] {
-        let id = new_stream_id();
-        let token = token_for(Scope::Publish, app, STRONG, &id);
-        // No close line: the stream goes on running, and holds its app's only slot.
-        let response = send(addr, publish(&id, &token, "", "{\"data\":\"hi\"}\n")).await;
-        statuses.push(response[9..12].to_owned());
+    assert_eq!(publish_status(addr, "db-loose", STRONG).await, 200);
+    for spelling in ["DB-LOOSE", "Db-Loose"] {
+        let status = publish_status(addr, spelling, STRONG).await;
+        assert_eq!(status, 401, "{spelling}");
     }
-    assert_eq!(statuses, ["200", "429", "200", "200"]);
 }
 
 #[tokio::test]
