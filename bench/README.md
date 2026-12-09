@@ -4,87 +4,79 @@ IQ-Stream does one job: relaying an LLM app's events from its backend to browser
 
 ## Results
 
-Measured on AWS (eu-central-1), on Graviton4 instances, each server alone on one of two VM types: a `c8g.medium` (1 vCPU, 2 GiB) and a `c8g.large` (2 vCPUs, 4 GiB). The load generator ran on a VM of its own in the same zone, a `c8g.4xlarge` (16 vCPUs) or larger, and never used half of its CPU. Each server ran as it does in production, which is not the same for all of them, and IQ also as it runs without a proxy:
+Measured on AWS on 9 December 2026, on one vCPU, with every server answering plain HTTP itself: no TLS, and no proxy or load balancer in front of any of them. IQ held every level it was given, up to 3,500 concurrent runs. Soketi held 300 and Mercure 100; Laravel Reverb and Mercure with history did not hold 100, the lowest level.
 
-| Server | HTTPS | Browsers | Backends |
-| --- | --- | --- | --- |
-| IQ, this repository's server | none: plain HTTP/1.1, as behind a reverse proxy, with `FLUSH_INTERVAL_MS=50` | HTTP/1.1 | HTTP/1.1 |
-| IQ with HTTPS, on one vCPU | the server itself (`TLS_CERT_FILE`, `HTTP2=1`), as without a proxy, with `FLUSH_INTERVAL_MS=50` | HTTP/2 | HTTP/1.1 |
-| Mercure, with and without history | the server itself: Mercure is built on Caddy | HTTP/2 | HTTP/1.1 |
-| Laravel Reverb, Soketi | nginx 1.29 in front, as their documentation deploys them; nginx's CPU and memory count as theirs | WebSocket over HTTP/1.1 | HTTP/1.1 |
+| Server | Holds | First level that did not hold | Most delivered | CPU per event |
+| --- | ---: | --- | ---: | ---: |
+| **IQ** | **3,500 runs** | none, up to 3,500 runs | **148,272 events/s** | 6.4 to 7.6 µs |
+| Soketi | 300 runs | 600 runs: 49% delivered | 12,651 events/s | 68 to 78 µs |
+| Mercure | 100 runs | 300 runs: 79% delivered | 10,141 events/s | 97 to 100 µs |
+| Laravel Reverb | under 100 runs | 100 runs: 96.9% delivered, with a p99 latency of 443 ms | 4,140 events/s | 238 to 243 µs |
+| Mercure with history (Bolt) | under 100 runs | 100 runs: 11% delivered | 490 events/s | 201 µs |
 
-**IQ's main figures leave out TLS, which the others paid for**: Mercure itself, and Reverb and Soketi through nginx. IQ with HTTPS, answering TLS and HTTP/2 itself, was measured on one vCPU, where it gives the like-for-like comparison. On two vCPUs, the comparison below still favours IQ by the cost of TLS.
+A level holds when at least 99% of the offered events arrive, with a p99 latency of 250 ms at most. Events a browser missed while it reconnected, on a server that keeps no history, count as arrived for that rule: they say what a server keeps, not whether it keeps up, and have a column of their own below.
 
-On one vCPU, every server ran as one process. On two, IQ ran its one process with two worker threads, Mercure its one process on both CPUs, and Reverb and Soketi a process per CPU with Redis between them (see [Fairness](#fairness)). IQ had a memory limit of 1,200 MiB on the `c8g.medium` and 3,640 MiB on the `c8g.large`; Mercure, Reverb and Soketi had 1,804 MiB and 3,640 MiB.
+The levels were 100, 300, 600, 1,000, 2,000, 2,500 and 3,000 concurrent runs, and 3,500 on IQ alone. Each ran once, for 30 seconds, after a ramp of one run's length, about 10 seconds. A server's levels stopped at the first that clearly fell behind: under 95% delivered, or a p99 latency over a second.
 
-IQ's levels come from raising the load until it fell behind: a level holds when at least 99% of the events arrive and the p99 latency stays under 250 ms. On one vCPU, each level ran once for 30 seconds, in steps of 250 runs; on two, each ran twice for 60 seconds, in steps of 100, and held at both repeats. The others ran once at each of the benchmark's levels, 100, 300 and 1,000 concurrent runs per vCPU.
+### The environment
 
-| Server | One vCPU: holds | One vCPU: most delivered | Two vCPUs: holds | Two vCPUs: most delivered |
-| --- | ---: | ---: | ---: | ---: |
-| **IQ** | **2,500 runs** | **161,917 events/s** | **4,100 runs** | **220,744 events/s** |
-| **IQ with HTTPS** | **2,000 runs** | **94,947 events/s** | not measured | not measured |
-| Mercure | 100 runs | 6,976 events/s | 200 runs | 12,852 events/s |
-| Soketi + nginx | 100 runs | 4,505 events/s | under 200 runs | 6,547 events/s |
-| Laravel Reverb + nginx | under 100 runs | 1,910 events/s | under 200 runs | 3,381 events/s |
-| Mercure with history (Bolt) | under 100 runs | 463 events/s | under 200 runs | 459 events/s |
+| | |
+| --- | --- |
+| Where | AWS, eu-central-1: two VMs in the same zone, the load generator reaching the server at its private address |
+| The server's VM | `c8g.medium`: one Graviton4 vCPU, 2 GiB, a 20 GiB gp3 volume at its defaults (3,000 IOPS, 125 MiB/s) |
+| The load generator's VM | `c8g.4xlarge`: 16 vCPUs, 32 GiB. It used 20% of its CPU at most, and its busiest thread 20% of a vCPU |
+| System | Amazon Linux 2023, kernel 6.18, and Docker 25.0.18, on both |
+| Network | plain HTTP/1.1, from the load generator straight to the server's port, for browsers and backends alike. Containers on the host's network, and Docker with no bridge and no firewall rules (`"bridge": "none"`, `"iptables": false`), so the kernel tracks no connection |
+| Kernel settings | on the server, `net.core.somaxconn` and `net.ipv4.tcp_max_syn_backlog` at 65,535; on the load generator, `net.ipv4.ip_local_port_range = 1024 65535` and `net.ipv4.tcp_tw_reuse = 1` |
+| Each server | alone on the VM, as one process, in a fresh container for every level: `docker run --network host --memory 1500m --ulimit nofile=65536:65536`, with the image and the environment of [`compose.yaml`](compose.yaml) |
+| The load generator | [`loadgen/`](loadgen) as it is, in `node:24-slim` (Node.js 24.24.0) on the host's network: `node main.js --target <server> --host <the server's address> --port <its port> --streams <runs> --duration 30` |
+| The workload | the defaults of [The workload](#the-workload): 429 events per run at 50 a second, one browser per run, and a dropped connection in 10% of runs |
 
-For the others, holds is the highest of the benchmark's levels at which they delivered at least 99% with a p99 latency under 250 ms: their limit lies between it and the next level, where they delivered 55% at most. Their most delivered is what they managed while overloaded, with events arriving seconds late, so it is more than they can serve on time.
+| Server | Version | Image |
+| --- | --- | --- |
+| IQ | 1.0.0, with `FLUSH_INTERVAL_MS=50` | `ghcr.io/neuron-core/iq-stream:1.0.0`, the release's image rather than one built from the working tree |
+| Mercure, with and without history | 1.1.6 | `dunglas/mercure:v1.1.6`, with its default transport, Bolt, and with `transport local` |
+| Laravel Reverb | 1.15.0, on Laravel 13.46.0 and PHP 8.3.37 with ext-uv and OPcache JIT | built from [`servers/reverb`](servers/reverb/Dockerfile) |
+| Soketi | 1.6 | `quay.io/soketi/soketi:1.6-16-debian` |
 
-Without TLS, IQ delivers at most 17 to 23 times as many events per second as Mercure, the fastest of the others, 34 to 36 times as many as Soketi, 65 to 85 times as many as Reverb, and 350 to 480 times as many as Mercure with history. At its limit, each event costs IQ 9 µs of CPU on one vCPU and 11 µs on two. That compares with 135 to 151 µs for Mercure, 212 to 314 µs for Soketi with nginx, and 501 to 597 µs for Reverb with nginx, each with TLS. IQ also resumes browsers: none of the 791 that reconnected at 2,500 runs on one vCPU missed an event, nor any of the 4,801 at 4,100 runs on two. Each browser that reconnected to Mercure or Soketi, which keep nothing, lost about 51 of its run's 429 events.
+`bench/run.sh` runs the server and the load generator on one machine, so it was not what ran here: the commands above did, one on each VM. The server's CPU is its container's CPU time over the 30 seconds, and its memory the most the container held, reclaimable page cache aside, read every half second, both from its cgroup. Neither VM went past one of EC2's network allowances (bandwidth, packets, tracked connections) at any level.
 
-With HTTPS on both sides, on one vCPU, IQ holds 2,000 runs, 20 times as many as Mercure, delivering 85,171 events/s. Its ramp stopped at the first level that fell behind, 2,250 runs, so its most delivered is that level's, 94,947 events/s: 14 times Mercure's most. TLS and HTTP/2 cost IQ a fifth of the runs it holds without them, 2,000 against 2,500. At its limit, each event costs it 11 µs of CPU, against 9 µs without TLS and 135 to 151 µs for Mercure. None of the browsers that reconnected at 2,000 runs missed an event.
+### Every level
 
-IQ's figures come from December 2026, with this load generator and workload. On one vCPU it was a build that reads each publish in bulk, as this repository's server does. On two vCPUs it was a slightly earlier build, whose publishes hyper read one chunk per pass of the runtime (see [docs/architecture.md](../docs/architecture.md)). That made it fall behind sooner on one vCPU, 2,300 runs against 2,500 by this rule, so this repository's server likely holds more on two vCPUs than the table shows. IQ with HTTPS was a build of the next day, which also reads each publish in bulk, with an ECDSA P-256 certificate and its issuer's, as Let's Encrypt issues them. The others' figures come from November 2026, measured alongside an earlier IQ whose figures no longer apply.
+Delivered is the share of the offered events that reached the browsers, and Missed the share that browsers which reconnected never received: a level needs 99% from the two together. Missed is left out (–) for a server that delivered under 90%, whose backlog then blurs it. Events/s is what reached the browsers. CPU is the server's CPU time as a share of the vCPU, and CPU per event that time divided by the events delivered. Peak memory is the most the server held during the measurement. Latency runs from the moment an event was due to the moment the browser received it.
 
-In the tables below, Delivered is the share of the offered events that reached the browsers; below 99%, the server fell behind. Events/s is what reached them. CPU is the server's CPU time, nginx's included, as a share of one vCPU, and CPU per event that time divided by the events delivered. Memory per run is the peak memory beyond what the server used idle, divided by the concurrent runs. p99 latency runs from the moment an event was due to the moment the browser received it. Missed is the share of the offered events that browsers which reconnected never received, left out (–) for a server that delivered under 90%, whose backlog then blurs it.
+| Concurrent runs | Server | Holds | Delivered | Missed | Events/s | CPU | CPU per event | Peak memory | p50 latency | p99 latency |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 (4,273 events/s) | IQ | yes | 99.95% | 0 | 4,271 | 3% | 6.5 µs | 17 MiB | 26 ms | 51 ms |
+|  | Soketi | yes | 99.11% | 0.84% | 4,235 | 29% | 68 µs | 86 MiB | 0.4 ms | 1.2 ms |
+|  | Mercure | yes | 98.92% | 1.01% | 4,227 | 42% | 100 µs | 39 MiB | 0.2 ms | 2.1 ms |
+|  | Laravel Reverb | no | 96.89% | 0.91% | 4,140 | 99% | 238 µs | 60 MiB | 73 ms | 443 ms |
+|  | Mercure with history (Bolt) | no | 11% | – | 490 | 10% | 201 µs | 33 MiB | 16.9 s | 31.3 s |
+| 300 (12,819 events/s) | IQ | yes | 99.86% | 0 | 12,801 | 8% | 6.4 µs | 44 MiB | 26 ms | 51 ms |
+|  | Soketi | yes | 98.69% | 0.99% | 12,651 | 92% | 73 µs | 71 MiB | 1.1 ms | 46 ms |
+|  | Mercure | no | 79% | – | 10,141 | 99% | 97 µs | 67 MiB | 939 ms | 4.2 s |
+|  | Laravel Reverb | no | 32% | – | 4,095 | 99% | 243 µs | 61 MiB | 7.1 s | 20.2 s |
+| 600 (25,637 events/s) | IQ | yes | 100% | 0 | 25,643 | 17% | 6.6 µs | 86 MiB | 26 ms | 51 ms |
+|  | Soketi | no | 49% | – | 12,634 | 99% | 78 µs | 81 MiB | 3.4 s | 9.9 s |
+| 1,000 (42,729 events/s) | IQ | yes | 99.98% | 0 | 42,721 | 30% | 7.0 µs | 142 MiB | 26 ms | 51 ms |
+| 2,000 (85,458 events/s) | IQ | yes | 99.98% | 0 | 85,438 | 63% | 7.4 µs | 280 MiB | 26 ms | 51 ms |
+| 2,500 (106,823 events/s) | IQ | yes | 100% | 0 | 106,832 | 81% | 7.6 µs | 352 MiB | 26 ms | 51 ms |
+| 3,000 (128,187 events/s) | IQ | yes | 99.67% | 0 | 127,769 | 97% | 7.6 µs | 424 MiB | 37 ms | 79 ms |
+| 3,500 (149,552 events/s) | IQ | yes | 99.14% | 0 | 148,272 | 96% | 6.5 µs | 492 MiB | 59 ms | 113 ms |
 
-### One vCPU
+**IQ** keeps up at every level. Up to 2,500 runs, its latency is that of its batching alone: with `FLUSH_INTERVAL_MS=50` it holds each browser's events for up to 50 ms, so half arrive within 26 ms and 99% within 51 ms. At 3,000 runs its vCPU is full, and the p99 rises to 79 ms. At 3,500 it delivers 99.14%, 0.14 points above the line, with a p99 of 113 ms. No level it ran fell behind, so its limit is at 3,500 runs or a little past it. Each event costs it 6.4 to 7.6 µs of CPU, and each run in flight about 144 KiB of memory, the run's events included. None of the 3,859 browsers that reconnected to it, over the eight levels, missed an event.
 
-On a `c8g.medium`. IQ, which holds 2,500 concurrent runs on one vCPU, and 2,000 with HTTPS, was not run at these levels.
+**Soketi** keeps up at 100 and 300 runs, at 68 to 73 µs per event, with its vCPU at 92% at 300, and delivers half of 600: about 12,650 events/s is the most it relays. **Mercure** keeps up at 100 runs, at 100 µs per event, and delivers 79% of 300, with events arriving seconds late. **Laravel Reverb** has its vCPU full at 100 runs, at 238 µs per event: it delivers 96.9% of them, with a p99 of 443 ms, and a third of 300. **Mercure with history** delivers 490 events/s at 100 runs with its CPU at 10%: it commits every update to its database file before relaying it, and on the VM's network disk that, not the CPU, sets its pace.
 
-| Concurrent runs | Server | Delivered | Events/s | CPU | CPU per event | Peak memory | Memory per run | p99 latency | Missed |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 (4,273 events/s) | Mercure | 99.8% | 4,208 | 57% | 136 µs | 79 MiB | 685 KiB | 43 ms | 1.3% |
-|  | Mercure with history (Bolt) | 11% | 454 | 13% | 284 µs | 59 MiB | 487 KiB | 57.8 s | – |
-|  | Laravel Reverb + nginx | 45% | 1,910 | 96% | 501 µs | 111 MiB | 177 KiB | 12.1 s | – |
-|  | Soketi + nginx | 100% | 4,218 | 92% | 218 µs | 110 MiB | 352 KiB | 73 ms | 1.4% |
-| 300 (12,819 events/s) | Mercure | 55% | 6,976 | 94% | 135 µs | 139 MiB | 439 KiB | 8.3 s | – |
-|  | Mercure with history (Bolt) | 3.6% | 460 | 13% | 291 µs | 87 MiB | 257 KiB | 63.8 s | – |
-|  | Laravel Reverb + nginx | 15% | 1,896 | 96% | 505 µs | 130 MiB | 157 KiB | 53.4 s | – |
-|  | Soketi + nginx | 35% | 4,505 | 96% | 212 µs | 137 MiB | 221 KiB | 18.0 s | – |
-| 1,000 (42,729 events/s) | Mercure | 16% | 6,775 | 95% | 140 µs | 293 MiB | 289 KiB | 51.3 s | – |
-|  | Mercure with history (Bolt) | 1.1% | 463 | 14% | 296 µs | 254 MiB | 248 KiB | 65.1 s | – |
-|  | Laravel Reverb + nginx | 4.3% | 1,836 | 96% | 523 µs | 231 MiB | 151 KiB | 57.8 s | – |
-|  | Soketi + nginx | 9.8% | 4,210 | 96% | 227 µs | 246 MiB | 161 KiB | 58.9 s | – |
+At its highest level, IQ delivers 12 times as many events per second as Soketi at its best, 15 times as many as Mercure, 36 times as many as Reverb and 300 times as many as Mercure with history. Each browser that reconnected to Soketi, Mercure or Reverb, which keep nothing, lost about 50 of its run's 429 events.
 
-Mercure and Soketi keep up at 100 concurrent runs, at 136 and 218 µs of CPU per event, and neither does at 300: Mercure peaks at 6,976 events/s, and Soketi at 4,505. In front of Soketi, nginx takes 41 to 43% of the CPU, and 28% in front of Reverb. Reverb with nginx delivers 45% at 100, 1,910 events/s at most, at about 500 µs per event; at 1,000, it let 1,115 publishes time out and dropped 20 subscribes. Mercure with history never passes 463 events/s, with its CPU at 13 to 14%: it commits every update to its database file before relaying it, and on the VM's network disk that, not the CPU, sets its pace.
-
-### Two vCPUs
-
-On a `c8g.large`. IQ, which holds 4,100 concurrent runs on two vCPUs, was not run at these levels.
-
-| Concurrent runs | Server | Delivered | Events/s | CPU | CPU per event | Peak memory | Memory per run | p99 latency | Missed |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 200 (8,546 events/s) | Mercure | 99.8% | 8,443 | 126% | 149 µs | 125 MiB | 581 KiB | 21 ms | 1.0% |
-|  | Mercure with history (Bolt) | 5.3% | 453 | 15% | 322 µs | 72 MiB | 308 KiB | 61.3 s | – |
-|  | Laravel Reverb, scaled out + nginx | 40% | 3,381 | 192% | 569 µs | 203 MiB | 174 KiB | 15.0 s | – |
-|  | Soketi, scaled out + nginx | 77% | 6,519 | 193% | 296 µs | 272 MiB | 647 KiB | 3.3 s | – |
-| 600 (25,637 events/s) | Mercure | 50% | 12,852 | 190% | 148 µs | 254 MiB | 412 KiB | 10.1 s | – |
-|  | Mercure with history (Bolt) | 1.8% | 459 | 15% | 322 µs | 157 MiB | 248 KiB | 65.1 s | – |
-|  | Laravel Reverb, scaled out + nginx | 13% | 3,325 | 194% | 582 µs | 260 MiB | 157 KiB | 55.5 s | – |
-|  | Soketi, scaled out + nginx | 26% | 6,547 | 193% | 295 µs | 329 MiB | 283 KiB | 28.3 s | – |
-| 2,000 (85,458 events/s) | Mercure | 15% | 12,781 | 194% | 151 µs | 558 MiB | 280 KiB | 52.3 s | – |
-|  | Mercure with history (Bolt) | 0.5% | 454 | 16% | 361 µs | 494 MiB | 247 KiB | 65.1 s | – |
-|  | Laravel Reverb, scaled out + nginx | 3.8% | 3,257 | 195% | 597 µs | 476 MiB | 157 KiB | 61.3 s | – |
-|  | Soketi, scaled out + nginx | 7.2% | 6,161 | 194% | 314 µs | 504 MiB | 184 KiB | 60.1 s | – |
-
-Only Mercure keeps up at 200 concurrent runs, and it peaks at 12,852 events/s, 1.8 times its best on one vCPU. Scaled out, Soketi delivers 6,547 events/s at most, 1.5 times its best on one process, and Reverb 3,381, 1.8 times, and each event costs them more than on one process: 295 to 314 µs for Soketi, against 212 to 227, and 569 to 597 µs for Reverb, against 501 to 523. That is the hop through Redis, which hands every event to every process. At 2,000, scaled-out Reverb let 1,301 publishes time out. Mercure with history stays at about 455 events/s, as on one vCPU.
+No server refused a subscribe or a publish, and no browser that stayed connected lost an event. On Soketi and Mercure, 2 to 4 runs per level did not see their end within 10 seconds, and one on Reverb at 300 runs; on IQ, none.
 
 ## Running it
 
 You need Docker and at least 2 CPUs available to it (4 or more is better: the server gets 1, the load generator the rest). Nothing else: `bench/run.sh` runs the benchmark in a container of its own, with the Docker CLI and Compose.
 
-`bench/run.sh` runs every server on one machine, in Docker, over plain HTTP: it compares them quickly on any machine, without TLS. The [Results](#results) come from the same load generator and workload, with each server on a VM of its own and set up as described there. There, Mercure's browsers, and IQ's with HTTPS, subscribed over HTTP/2, through an addition to the load generator that is not part of `bench/`; IQ's without TLS subscribed over HTTP/1.1, as here.
+`bench/run.sh` runs every server on one machine, in Docker, over plain HTTP: it compares them quickly on any machine, without TLS. The [Results](#results) come from the same servers, load generator and workload, over plain HTTP too, with the server on a VM of its own and the load generator on another.
 
 ```bash
 bench/run.sh            # one CPU: 100, 300 and 1,000 concurrent runs on every server, then 2,000 on IQ alone, about 12 minutes
@@ -175,9 +167,9 @@ Latency is measured from the event's due time, not from when the publisher manag
 
 ## Fairness
 
-**One server at a time, on the same resources.** Each run starts a fresh container, pinned to the same CPUs (`--cpus`, 1 by default) and with the same memory limit (`--memory`, 2g). The load generator runs on the other CPUs, inside the same Docker network: on Docker Desktop this keeps traffic inside its Linux VM, away from the slow port forwarding. If the load generator comes close to its CPU limit, the report says so, since it could then be what limits the server. For the [Results](#results) on AWS, each server had a VM of its own, of the same type and with the same memory limit, and the load generator another.
+**One server at a time, on the same resources.** Each run starts a fresh container, pinned to the same CPUs (`--cpus`, 1 by default) and with the same memory limit (`--memory`, 2g). The load generator runs on the other CPUs, inside the same Docker network: on Docker Desktop this keeps traffic inside its Linux VM, away from the slow port forwarding. If the load generator comes close to its CPU limit, the report says so, since it could then be what limits the server. For the [Results](#results) on AWS, the servers ran one at a time on the same VM, with the same memory limit, and the load generator on another.
 
-**Each competitor in its fastest setup, and Mercure also doing IQ's job.** `mercure` uses the in-memory `local` transport, Mercure's fastest: it relays each update and forgets it, so a browser that reconnects gets nothing it missed. `mercure-bolt` keeps Mercure's default transport, Bolt, which also writes every update to a database file, so a reconnecting browser gets what it missed, as with IQ. Bolt commits every update to that file before relaying it, so its numbers depend on the disk as much as on the CPU: in the results above it never passed 463 events/s, with its CPU never above 16%. Reverb runs in a fresh Laravel app with the `ext-uv` event loop its docs require past 1,024 connections, OPcache with JIT, and production settings. Soketi runs its official image as configured by default. IQ runs the working tree's code, built in release mode in its own image ([`servers/iq/Dockerfile`](servers/iq/Dockerfile)), with its default settings but `FLUSH_INTERVAL_MS=50`. It is one process, whose Tokio runtime has a worker thread per CPU it is given. Every thread serves every stream, so an answer's backend and browsers meet in the same memory whichever threads their connections land on, and no connection is handed between processes.
+**Each competitor in its fastest setup, and Mercure also doing IQ's job.** `mercure` uses the in-memory `local` transport, Mercure's fastest: it relays each update and forgets it, so a browser that reconnects gets nothing it missed. `mercure-bolt` keeps Mercure's default transport, Bolt, which also writes every update to a database file, so a reconnecting browser gets what it missed, as with IQ. Bolt commits every update to that file before relaying it, so its numbers depend on the disk as much as on the CPU: in the results above it delivered 490 events/s, with its CPU at 10%. Reverb runs in a fresh Laravel app with the `ext-uv` event loop its docs require past 1,024 connections, OPcache with JIT, and production settings. Soketi runs its official image as configured by default. IQ runs the working tree's code, built in release mode in its own image ([`servers/iq/Dockerfile`](servers/iq/Dockerfile)), with its default settings but `FLUSH_INTERVAL_MS=50`. It is one process, whose Tokio runtime has a worker thread per CPU it is given. Every thread serves every stream, so an answer's backend and browsers meet in the same memory whichever threads their connections land on, and no connection is handed between processes.
 
 **Reverb and Soketi scaled out, on more than one CPU.** Each runs one event loop per process, and their documentation scales them out with several processes behind a load balancer, which relay events to one another through Redis: `REVERB_SCALING_ENABLED` for Reverb, the Redis adapter for Soketi. `reverb-scaled` and `soketi-scaled` do that on the server's CPUs, in one container: a process per CPU, Redis on localhost with persistence off, and every process listening on the same port with `SO_REUSEPORT`, so that the kernel spreads connections across them. That is the cheapest load balancer there is, with no proxy copying their frames. The container's CPU and memory include Redis. An event goes to whichever process took the backend's request, which publishes it to Redis, and the process that holds the browser's socket delivers it: one Redis `PUBLISH` per event, as counted during a run. Reverb's image has Redis 8, from Alpine; Soketi's has Redis 6.0, the newest its Debian 11 base offers.
 
@@ -186,9 +178,8 @@ Latency is measured from the event's due time, not from when the publisher manag
 - One CPU measures efficiency per core. With `--cpus 2` or more, IQ and Mercure use every core from one server, while Reverb and Soketi need Redis between their processes, and their numbers include it.
 - IQ keeps each running run's events in memory, so a browser that reconnects resumes where it left off, and Mem/run includes them; `mercure-bolt` keeps its history on disk, and the others keep nothing, which their Missed column shows.
 - Node.js (Soketi's runtime) and Go (Mercure's) grow their heaps lazily, so peak memory partly depends on when the garbage collector ran. Rust (IQ's language) and PHP (Reverb's) free memory as soon as nothing refers to it, so their peaks follow the load more closely.
-- In the [Results](#results), Reverb's and Soketi's numbers include nginx in front of them for HTTPS, as their documentation deploys them, and Mercure answers HTTPS itself. IQ's have no TLS at all, as behind a reverse proxy, but for IQ with HTTPS, which answers HTTPS itself, as Mercure does.
-- IQ with HTTPS opened new TLS connections for every run, each with a full handshake, where browsers reuse theirs. Its TLS, rustls with the `ring` provider, has no post-quantum key exchange, so those handshakes used X25519.
-- On AWS, IQ's levels come from runs of its own at a finer step, a month after the others' single runs at each of the benchmark's levels. All ran on VMs of the same types with the same load generator.
+- The [Results](#results) have no TLS, for any server. In production the server, or a proxy in front of it, ends TLS, at a cost of its own.
+- In the [Results](#results), each level ran once, for 30 seconds: a level within a point or two of the line, as Reverb's at 100 runs and IQ's at 3,500, could land on the other side on another run.
 - Absolute numbers depend on the CPU; compare servers within one run, on one machine. Linux gives the most stable numbers.
 
 ## Layout
