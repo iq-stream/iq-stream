@@ -4,8 +4,8 @@
 # Only reachable through the HTTP client, which the server never uses. Review on 2027-01-01.
 # CVE-2026-00000
 
-# OpenSSL's QUIC code, in the distroless base image's libssl3t64 3.5.9; Debian fixed both in
-# 3.5.10. The server never loads libssl: its TLS is rustls, and the binary links only libc, libm
-# and libgcc_s. Remove both once gcr.io/distroless/cc-debian13 ships 3.5.10. Review on 2026-12-18.
-CVE-2026-107494
-CVE-2026-124709
+# glibc passed OUTPUT_CHARSET on to setuid and setgid programs, letting a local user who can run
+# one escalate privileges; Debian fixed it in libc6 2.41-12+deb13u6. The image holds no setuid or
+# setgid program, and the server, its only program, is not one and runs as uid 65532. Remove it
+# once gcr.io/distroless/cc-debian13 ships 2.41-12+deb13u6. Review on 2026-12-16.
+CVE-2026-136270

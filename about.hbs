@@ -1,0 +1,14 @@
+Third-party software in IQ-Stream
+
+The iq-stream binary is built from the Rust crates below. Each license text is
+printed once, followed by the crates it covers. IQ-Stream's own license is LICENSE.
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{id}})
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

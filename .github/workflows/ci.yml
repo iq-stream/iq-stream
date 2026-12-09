@@ -187,12 +187,14 @@ jobs:
   # The signing key is named only in the signing-key and sign jobs, which run no third-party code
   # but cosign's installer. A runner holds every secret its job names, where any step of that job
   # could read it, so the key must never be named in the build or publish jobs, which run Docker's
-  # actions.
+  # actions. Both jobs run in the release environment, which holds the key, accepts only version
+  # tags and waits for its reviewer's approval.
 
   # Checked before anything is pushed, so a missing key cannot leave an unsigned release behind.
   signing-key:
     name: The signing key is configured
     if: github.ref_type == 'tag'
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -258,6 +260,9 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}},enable=${{ !startsWith(github.ref_name, '0.') && !startsWith(github.ref_name, 'v0.') }}
+          # GitHub reads LICENSE as "Other" (NOASSERTION), which the action would write here.
+          labels: org.opencontainers.image.licenses=BUSL-1.1
+          annotations: org.opencontainers.image.licenses=BUSL-1.1
         env:
           # GHCR reads the description and source link from the multi-platform index, which the
           # publish job annotates; each image is annotated too.
@@ -340,6 +345,7 @@ jobs:
   sign:
     name: Sign the image
     needs: publish
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

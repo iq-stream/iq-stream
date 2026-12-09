@@ -1,0 +1,9 @@
+# cargo-about's settings for THIRD-PARTY-NOTICES (see Releasing in CONTRIBUTING.md): the crates the
+# Linux binary is built from, on both platforms the image is published for. Where a crate offers a
+# choice of licenses, the first one listed here is used.
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "CDLA-Permissive-2.0", "Zlib", "BSL-1.0"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The server itself (publish = false in Cargo.toml), whose license is LICENSE.
+private = { ignore = true }

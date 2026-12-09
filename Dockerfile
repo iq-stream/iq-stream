@@ -19,8 +19,8 @@ FROM gcr.io/distroless/cc-debian13:nonroot
 # other users, so a container run under another uid (OpenShift, Kubernetes' runAsUser) would stop.
 WORKDIR /app
 COPY --from=build /src/target/release/iq-stream /usr/local/bin/iq-stream
-# The license asks every copy of the server to carry it.
-COPY LICENSE /usr/share/doc/iq-stream/LICENSE
+# The licenses ask every copy of the server, and of the crates it is built from, to carry them.
+COPY LICENSE THIRD-PARTY-NOTICES /usr/share/doc/iq-stream/
 # The image's nonroot user (uid 65532) runs the server: it only needs to read the binary, owned by
 # root, and the files you mount, such as a certificate.
 EXPOSE 8080
