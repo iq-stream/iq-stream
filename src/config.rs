@@ -16,8 +16,8 @@ pub struct Config {
     pub workers: usize,
     /// `TLS_CERT_FILE` and `TLS_KEY_FILE`: with both, the server answers HTTPS itself.
     pub tls: Option<(PathBuf, PathBuf)>,
-    /// `PLAIN_PORT`: with TLS, a second port that answers plain HTTP, for a proxy that reaches the
-    /// server over a private network and need not encrypt its requests again.
+    /// `PLAIN_PORT`: with TLS, a second port that answers plain HTTP, for backends that reach the
+    /// server over a private network and need not encrypt their publishes.
     pub plain_port: Option<u16>,
     /// `HTTP2`: HTTP/2 next to HTTP/1.1, by ALPN over TLS, by its preface in cleartext.
     pub http2: bool,

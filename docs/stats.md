@@ -85,7 +85,7 @@ Dates are ISO 8601 in UTC, to the millisecond. `apps` is a list of objects, each
 
 **`at`**: when the server answered.
 
-**`certificate`**: only when the server answers HTTPS itself (`TLS_CERT_FILE` and `TLS_KEY_FILE`): the first and the last moment the certificate it serves is valid. `notAfter` moves forward when the server loads a renewed certificate, so a `notAfter` that comes close means the renewal has stopped, or the server could not use the new files (it logs `certificate_reload_failed`). Behind a proxy that holds the certificate, the field is absent.
+**`certificate`**: only when the server answers HTTPS itself (`TLS_CERT_FILE` and `TLS_KEY_FILE`): the first and the last moment the certificate it serves is valid. `notAfter` moves forward when the server loads a renewed certificate, so a `notAfter` that comes close means the renewal has stopped, or the server could not use the new files (it logs `certificate_reload_failed`).
 
 **`since`**: when the server started counting this app: the first time it saw the app after it started, or after it forgot the app. Every number in `totals` counts from this moment. If `since` changes between two reads, the totals started over from zero.
 

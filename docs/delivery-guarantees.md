@@ -62,7 +62,7 @@ Taken together: **every subscriber of a stream either receives every frame, in o
 
 ## Liveness
 
-Every `HEARTBEAT_INTERVAL_MS` (15 s by default), the server writes a comment line, `: ping`, to every subscriber, so proxies and load balancers do not close a connection that is waiting for a slow model. `EventSource` ignores comments.
+Every `HEARTBEAT_INTERVAL_MS` (15 s by default), the server writes a comment line, `: ping`, to every subscriber, so nothing on its way closes a connection that is waiting for a slow model. `EventSource` ignores comments.
 
 ## What is not guaranteed
 
