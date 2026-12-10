@@ -937,7 +937,7 @@ async fn a_stream_published_over_several_requests_keeps_counting() {
 }
 
 #[tokio::test]
-async fn event_streams_carry_their_content_type_and_proxy_headers() {
+async fn event_streams_carry_their_content_type_and_cache_control() {
     let addr = server(&[]).await;
     let mut conn = open(addr, &subscribe(ID, None)).await;
     let head = read_until(&mut conn, "retry: 2000").await;
@@ -950,7 +950,6 @@ async fn event_streams_carry_their_content_type_and_proxy_headers() {
         header(&head, "cache-control"),
         Some("no-cache, no-transform")
     );
-    assert_eq!(header(&head, "x-accel-buffering"), Some("no"));
 }
 
 #[tokio::test]

@@ -445,7 +445,6 @@ fn events(subscription: Subscription, gzipped: bool) -> Response<Body> {
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("no-cache, no-transform"),
             );
-            headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
             if gzipped {
                 headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
             }
