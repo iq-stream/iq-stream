@@ -20,6 +20,7 @@ hyper-util = { version = "0.1.16", features = ["tokio", "server-auto", "http1", 
 http-body = "1"
 http-body-util = "0.1"
 bytes = "1.10"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

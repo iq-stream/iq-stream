@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -135,6 +136,61 @@ async fn read_until(conn: &mut TcpStream, needle: &str) -> String {
         .await
         .unwrap_or_else(|_| panic!("no {needle:?} within 5 s"));
     seen
+}
+
+/// A subscription by a client that accepts `encodings`, as a browser does `gzip, deflate, br, zstd`.
+fn subscribe_accepting(encodings: &str, id: &str, resume: Option<&str>) -> String {
+    let accept = format!("Host: x\r\nAccept-Encoding: {encodings}\r\n");
+    subscribe(id, resume).replace("Host: x\r\n", &accept)
+}
+
+/// The body of a chunked response, as far as its chunks arrived whole.
+fn dechunked(response: &[u8]) -> Vec<u8> {
+    let find = |bytes: &[u8], mark: &[u8]| bytes.windows(mark.len()).position(|w| w == mark);
+    let mut body = Vec::new();
+    let Some(head_end) = find(response, b"\r\n\r\n") else {
+        return body;
+    };
+    let mut rest = &response[head_end + 4..];
+    while let Some(size_end) = find(rest, b"\r\n") {
+        let size = std::str::from_utf8(&rest[..size_end]).unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        let Some(chunk) = rest.get(size_end + 2..size_end + 2 + size) else {
+            break;
+        };
+        body.extend_from_slice(chunk);
+        rest = rest.get(size_end + 2 + size + 2..).unwrap_or_default();
+    }
+    body
+}
+
+/// A gzip reader that was given `body`: what it decoded so far is its `get_ref()`, and its
+/// `finish()` fails unless the stream ended with the checksum and length of what it decoded.
+fn gzip_reader(body: &[u8]) -> flate2::write::GzDecoder<Vec<u8>> {
+    let mut reader = flate2::write::GzDecoder::new(Vec::new());
+    reader.write_all(body).unwrap();
+    reader.flush().unwrap();
+    reader
+}
+
+/// Like [`read_until`] for gzipped events: reads until `needle` arrives in them. `response` keeps
+/// the response's bytes from one call to the next.
+async fn read_gzipped_until(conn: &mut TcpStream, response: &mut Vec<u8>, needle: &str) {
+    let mut buf = [0; 16 * 1024];
+    let read = async {
+        loop {
+            let events = gzip_reader(&dechunked(response)).get_ref().clone();
+            if String::from_utf8_lossy(&events).contains(needle) {
+                break;
+            }
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed before {needle:?}");
+            response.extend_from_slice(&buf[..n]);
+        }
+    };
+    timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap_or_else(|_| panic!("no {needle:?} within 5 s"));
 }
 
 #[tokio::test]
@@ -895,6 +951,83 @@ async fn event_streams_carry_their_content_type_and_proxy_headers() {
         Some("no-cache, no-transform")
     );
     assert_eq!(header(&head, "x-accel-buffering"), Some("no"));
+}
+
+#[tokio::test]
+async fn a_subscriber_that_accepts_gzip_gets_its_events_compressed_as_they_come() {
+    let addr = server(&[("HEARTBEAT_INTERVAL_MS", "100")]).await;
+    let request = subscribe_accepting("gzip, deflate, br, zstd", ID, None);
+    let mut conn = open(addr, &request).await;
+    let mut response = Vec::new();
+    read_gzipped_until(&mut conn, &mut response, "retry: 2000\n\n").await;
+    let head = String::from_utf8_lossy(&response).into_owned();
+    assert_eq!(status(&head), "200");
+    assert_eq!(header(&head, "content-encoding"), Some("gzip"));
+    // Each write can be read as it comes: a heartbeat, then a frame while its publisher goes on.
+    read_gzipped_until(&mut conn, &mut response, ": ping\n\n").await;
+    let mut publisher = chunked_publish(addr, ID).await;
+    let first = chunk("{\"data\":\"Hello\"}\n");
+    publisher.write_all(first.as_bytes()).await.unwrap();
+    read_gzipped_until(&mut conn, &mut response, "id: 1\ndata: Hello\n\n").await;
+    let rest = chunk("{\"data\":\"world\"}\n{\"close\":\"end\"}\n") + "0\r\n\r\n";
+    publisher.write_all(rest.as_bytes()).await.unwrap();
+    conn.read_to_end(&mut response).await.unwrap();
+    let events = gzip_reader(&dechunked(&response)).finish().unwrap();
+    assert_eq!(
+        String::from_utf8(events).unwrap().replace(": ping\n\n", ""),
+        "retry: 2000\n\nid: 1\ndata: Hello\n\nid: 2\ndata: world\n\n\
+         id: closed\nevent: iq:end\ndata: {\"lastEventId\":2}\n\n"
+    );
+}
+
+#[tokio::test]
+async fn events_are_gzipped_only_for_a_client_that_accepts_gzip_and_unless_compression_is_off() {
+    // A resume into a stream the server never held: iq:gone at once.
+    let gone = "retry: 2000\n\nid: closed\nevent: iq:gone\ndata: {\"outcome\":\"unknown\"}\n\n";
+    let answer = |addr, request: String| async move {
+        let mut response = Vec::new();
+        let mut conn = open(addr, &request).await;
+        conn.read_to_end(&mut response).await.unwrap();
+        let encoding =
+            header(&String::from_utf8_lossy(&response), "content-encoding").map(str::to_owned);
+        (encoding, dechunked(&response))
+    };
+    let addr = server(&[]).await;
+    for accepted in ["gzip", "deflate, GZIP;q=0.8, br"] {
+        let (encoding, body) = answer(addr, subscribe_accepting(accepted, ID, Some("5"))).await;
+        assert_eq!(encoding.as_deref(), Some("gzip"), "{accepted}");
+        assert_eq!(gzip_reader(&body).finish().unwrap(), gone.as_bytes());
+    }
+    let off = server(&[("COMPRESSION", "0")]).await;
+    for (addr, request) in [
+        (addr, subscribe(ID, Some("5"))),
+        (addr, subscribe_accepting("br, zstd", ID, Some("5"))),
+        (
+            addr,
+            subscribe_accepting("gzip;q=0, identity", ID, Some("5")),
+        ),
+        (off, subscribe_accepting("gzip", ID, Some("5"))),
+    ] {
+        let (encoding, body) = answer(addr, request.clone()).await;
+        assert_eq!(encoding, None, "{request}");
+        assert_eq!(body, gone.as_bytes(), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn events_are_gzipped_over_http2_too() {
+    let addr = server(&[("HTTP2", "1")]).await;
+    let (mut sender, connection) = h2(addr).await;
+    tokio::spawn(connection);
+    let mut request = h2_subscribe(ID);
+    for (name, value) in [("accept-encoding", "gzip"), ("last-event-id", "5")] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.headers()["content-encoding"], "gzip");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let events = gzip_reader(&body).finish().unwrap();
+    assert!(events.ends_with(b"event: iq:gone\ndata: {\"outcome\":\"unknown\"}\n\n"));
 }
 
 #[tokio::test]

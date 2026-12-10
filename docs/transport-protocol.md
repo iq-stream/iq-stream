@@ -52,6 +52,8 @@ A `POST` without the header may open the stream, as the first one does. A header
 
 `GET /:id` with a `sub` token, `?token=` or `Authorization: Bearer`. A server that has `HTTP2` on answers it over HTTP/2 as well, with the same statuses and the same events; with `FLUSH_INTERVAL_MS`, events that come close together arrive in one read, as they may on any connection.
 
+When the request's `Accept-Encoding` lists `gzip`, a `200` stream is gzipped and says so with `Content-Encoding: gzip`, unless the server has `COMPRESSION=0`. Every write is flushed whole, so each event can be read as it arrives, and the events are the same once unpacked. Browsers send the header and unpack the stream themselves, for `EventSource` as for `fetch()`; a client that does not send it, or sends `gzip;q=0`, gets plain text. Answers with another status are never compressed.
+
 ### HTTP status
 
 | Status | Meaning |

@@ -2,6 +2,7 @@
 //! worker thread is free. HTTP/1.1 publishes are read by the server itself (see `http1`), every
 //! other request by hyper.
 
+mod gzip;
 mod handler;
 mod http1;
 mod routes;
@@ -53,6 +54,8 @@ pub(crate) struct State {
     registry: Arc<Registry>,
     apps: Arc<Apps>,
     cors_origins: Vec<String>,
+    /// Whether events are gzipped for the clients that accept it.
+    compression: bool,
     /// The SHA-256 of `STATS_KEY`: without it, `/stats` and `/metrics` are no route.
     stats_key: Option<[u8; 32]>,
     /// The certificate HTTPS answers with, whose dates `/stats` and `/metrics` give.
@@ -107,6 +110,7 @@ impl Server {
             tls = tls.is_some(),
             plain_port = config.plain_port,
             http2 = config.http2,
+            compression = config.compression,
             workers = config.workers,
             flush_interval_ms = registry.flush_interval.map_or(0, |i| i.as_millis() as u64),
             max_total_bytes = registry.max_total_bytes,
@@ -131,6 +135,7 @@ impl Server {
             registry,
             apps: Arc::new(apps),
             cors_origins: config.cors_origins,
+            compression: config.compression,
             stats_key: config.stats_key.map(|key| Sha256::digest(key).into()),
             certificate,
             handler,

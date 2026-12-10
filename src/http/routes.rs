@@ -13,15 +13,15 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, Uri};
 use tokio::sync::Notify;
 
+use super::gzip::Events;
 use super::handler::{Handover, Outcome, StreamRequest};
 use super::{State, stats};
 use crate::auth::{Denied, Grant, Scope};
 use crate::stream::{
-    Answer, Found, NewStream, PublishSession, SubscriberBody, Subscription, parse_event_id,
-    resume_point,
+    Answer, Found, NewStream, PublishSession, Subscription, parse_event_id, resume_point,
 };
 
-pub(super) type Body = Either<Full<Bytes>, SubscriberBody>;
+pub(super) type Body = Either<Full<Bytes>, Events>;
 
 /// What the body of a publish gives at each read.
 pub(super) enum Next {
@@ -371,13 +371,12 @@ async fn subscribe(
             grant,
             last_event_id,
             found,
-        } => events(state.registry.subscribe_to(
-            found,
-            &grant.app_key,
-            &grant.limits,
-            last_event_id,
-            cut,
-        )),
+        } => events(
+            state
+                .registry
+                .subscribe_to(found, &grant.app_key, &grant.limits, last_event_id, cut),
+            state.compression && accepts_gzip(request.headers()),
+        ),
         Subscribing::Redirect(location) => with(empty(302), header::LOCATION, location),
         // Only a subscription the server reads itself can be handed over (see `http1`).
         Subscribing::Handover(handed) => json(handed.unavailable(state)),
@@ -418,12 +417,24 @@ pub(super) async fn subscribing(
     }
 }
 
-fn events(subscription: Subscription) -> Response<Body> {
+/// Whether `Accept-Encoding` lists gzip, and not with `q=0`, which refuses it.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut codings = text(headers, header::ACCEPT_ENCODING).split(',');
+    codings.any(|coding| {
+        let (name, weight) = coding.split_once(';').unwrap_or((coding, ""));
+        let refused = weight
+            .split_once('=')
+            .is_some_and(|(_, q)| q.trim().parse() == Ok(0.0));
+        name.trim().eq_ignore_ascii_case("gzip") && !refused
+    })
+}
+
+fn events(subscription: Subscription, gzipped: bool) -> Response<Body> {
     match subscription {
         Subscription::NoContent => empty(204),
         Subscription::Refused(answer) => json(answer),
         Subscription::Events(events) => {
-            let mut response = Response::new(Either::Right(events));
+            let mut response = Response::new(Either::Right(Events::new(events, gzipped)));
             let headers = response.headers_mut();
             headers.insert(
                 header::CONTENT_TYPE,
@@ -434,6 +445,9 @@ fn events(subscription: Subscription) -> Response<Body> {
                 HeaderValue::from_static("no-cache, no-transform"),
             );
             headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+            if gzipped {
+                headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
             response
         }
     }

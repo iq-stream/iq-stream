@@ -21,6 +21,8 @@ pub struct Config {
     pub plain_port: Option<u16>,
     /// `HTTP2`: HTTP/2 next to HTTP/1.1, by ALPN over TLS, by its preface in cleartext.
     pub http2: bool,
+    /// `COMPRESSION`: events are gzipped for the clients that accept it, unless it is `0`.
+    pub compression: bool,
     pub cors_origins: Vec<String>,
     /// `LOG_LEVEL`: error, warn, info (the default), debug or trace.
     pub log_level: tracing::Level,
@@ -64,11 +66,6 @@ impl Config {
                 );
             }
         };
-        let http2 = match env.get("HTTP2") {
-            None | Some("0" | "false") => false,
-            Some("1" | "true") => true,
-            Some(_) => return Err("HTTP2 must be 1 or 0".into()),
-        };
         let port = env.number("PORT", 8080)?;
         let plain_port = env.optional_number("PLAIN_PORT")?;
         if plain_port.is_some() && tls.is_none() {
@@ -94,7 +91,8 @@ impl Config {
             plain_port: plain_port
                 .map(|port| u16::try_from(port).map_err(|_| "PLAIN_PORT must be at most 65535"))
                 .transpose()?,
-            http2,
+            http2: env.flag("HTTP2", false)?,
+            compression: env.flag("COMPRESSION", true)?,
             cors_origins,
             log_level: env
                 .get("LOG_LEVEL")
@@ -180,6 +178,16 @@ impl Env<'_> {
     /// The variable's value; unset, empty or blank is `None`.
     fn get(&self, name: &str) -> Option<&str> {
         self.0.get(name).map(|v| v.trim()).filter(|v| !v.is_empty())
+    }
+
+    /// `1` or `0`.
+    fn flag(&self, name: &str, default: bool) -> Result<bool, String> {
+        match self.get(name) {
+            None => Ok(default),
+            Some("1" | "true") => Ok(true),
+            Some("0" | "false") => Ok(false),
+            Some(_) => Err(format!("{name} must be 1 or 0")),
+        }
     }
 
     /// A positive decimal integer.
@@ -312,6 +320,20 @@ mod tests {
             let message = format!("{name} must be a non-negative integer");
             assert_eq!(per_s(&[(name, value)]), Err(message), "{value:?}");
         }
+    }
+
+    #[test]
+    fn events_are_compressed_unless_compression_is_0() {
+        let compression = |value: &str| config(&[("COMPRESSION", value)]).map(|c| c.compression);
+        assert!(config(&[]).unwrap().compression);
+        for (value, expected) in [("", true), ("1", true), ("true", true), ("0", false)] {
+            assert_eq!(compression(value), Ok(expected), "{value:?}");
+        }
+        assert_eq!(compression("false"), Ok(false));
+        assert_eq!(
+            compression("gzip"),
+            Err("COMPRESSION must be 1 or 0".to_owned())
+        );
     }
 
     #[test]

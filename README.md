@@ -141,6 +141,18 @@ FLUSH_INTERVAL_MS=50 ./iq-stream
 
 By default each chunk is sent the moment it arrives. With a flush interval, chunks that arrive close together for a browser leave in one write: the server then needs about a fifth less CPU per chunk, and text appears a few chunks at a time, at most 50 ms later. The first chunk after a pause and the end of a stream are never held back.
 
+### Compression
+
+Events are gzipped on their way to every browser that accepts it, and browsers all do: they ask for it with `Accept-Encoding`, as they do for a page, and unpack the events before `EventSource` or `fetch()` sees them. Nothing changes in your code. What an agent streams repeats itself from one event to the next, the same JSON keys and the same message id around a few new characters, and that repetition is what stays behind. In our measurements a stream of AG-UI token events left in about 15% of its size, and tokens published as bare text, which have little to repeat, in about 75%. With `FLUSH_INTERVAL_MS=50` those became 11% and 50%, since chunks that leave together are compressed together.
+
+It costs CPU on every write, between a quarter and a third more per chunk in those measurements and about a sixth more with batching, and a kilobyte of memory per browser. A proxy in front passes compressed events on as they are: streams carry `Cache-Control: no-transform`, which tells it neither to unpack them nor to compress them again.
+
+```bash
+COMPRESSION=0 ./iq-stream
+```
+
+sends plain text to everyone, as a client that does not ask for gzip always gets.
+
 ## Connect your apps
 
 Each app has a key and a secret, and optionally limits of its own. With only `APP_KEY` and `APP_SECRET` set, the server knows that one app. To serve many, keep them in Redis or in a database and set `APPS_REPOSITORY`. With both, the app of the environment is asked first, so it keeps working while the store is down.
@@ -390,6 +402,7 @@ oras cp -r --from-oci-layout iq-stream:1.0.0 registry.internal/iq-stream:1.0.0
 | `PLAIN_PORT` | none | With HTTPS in the server, a second port that answers plain HTTP, for a proxy on a private network |
 | `HTTP2` | `0` | `1` adds HTTP/2 |
 | `FLUSH_INTERVAL_MS` | `0` | How long a browser's chunks may wait for more, to leave together |
+| `COMPRESSION` | `1` | `0` sends events as plain text, even to the clients that accept gzip |
 | `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated origins allowed to subscribe from a browser |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
 | `SHUTDOWN_GRACE_MS` | `30000` | How long running streams get to finish on shutdown |
