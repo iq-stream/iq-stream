@@ -87,39 +87,23 @@ In a browser, `new EventSource(url)` receives the same events. A backend should 
 
 Each choice below is one or two environment variables, and they combine freely. None of them changes how backends and browsers use the server.
 
-### Behind a reverse proxy
-
-This is the default: the server speaks plain HTTP and your proxy (nginx, Caddy, a cloud load balancer) holds the certificate. Bind the server to the address the proxy reaches, give it its own domain or subdomain, since streams live at the root of the host, and tell the proxy not to buffer streams and not to cut long requests:
-
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:8080;
-    proxy_http_version 1.1;
-    proxy_set_header Connection "";
-    proxy_buffering off;
-    proxy_request_buffering off;
-    proxy_read_timeout 1h;
-    proxy_send_timeout 1h;
-}
-```
-
-```bash
-HOST=127.0.0.1 PORT=8080 ./iq-stream
-```
-
 ### HTTPS in the server
 
-Without a proxy, give the server a PEM certificate, followed by its chain as Let's Encrypt's `fullchain.pem` is, and its key. The port then answers HTTPS only, with TLS 1.2 and 1.3:
+Browsers and backends connect to the server directly, so in production it answers HTTPS itself. Point a domain or subdomain of its own at it, and give the server a PEM certificate for that name, followed by its chain as Let's Encrypt's `fullchain.pem` is, and its key. The port then answers HTTPS only, with TLS 1.2 and 1.3:
 
 ```bash
 TLS_CERT_FILE=/etc/letsencrypt/live/stream.example.com/fullchain.pem \
 TLS_KEY_FILE=/etc/letsencrypt/live/stream.example.com/privkey.pem \
-PORT=443 ./iq-stream
+HTTP2=1 PORT=443 ./iq-stream
 ```
+
+`HTTP2=1` lets a browser follow all its streams over one connection (see [HTTP/2](#http2)). To get the certificate from Let's Encrypt, `certbot certonly --standalone -d stream.example.com` answers its challenge on port 80, which the server leaves free.
 
 Your ACME client renews the files; the server needs no restart. It compares them with what it loaded every minute, and at once on `SIGHUP`, so a renewal hook can run `kill -HUP <pid>`. New connections get the new certificate and open ones keep theirs. A pair it cannot use, such as a new key next to the old certificate halfway through a renewal, is logged as `certificate_reload_failed` and the current certificate stays. Binding port 443 as a non-root user needs `setcap 'cap_net_bind_service=+ep' iq-stream`.
 
-When browsers come to the server over HTTPS but your backends publish through a proxy on a private network, `PLAIN_PORT=8080` adds a second port that answers plain HTTP, as the server does without TLS. The proxy then passes publishes on without encrypting them again. Keep that port closed to the internet, with a firewall or a security group.
+In your own account on a cloud provider, the server can also sit behind the provider's network load balancer, such as AWS's Network Load Balancer or Google Cloud's passthrough Network Load Balancer, with this one server as its target, since a stream's publish and its subscribers must reach the same server (see [Run several servers](#run-several-servers)). A TCP listener on port 443 forwards each connection to the server still encrypted, so the server keeps its certificate and everything above holds. Point the load balancer's health check at `/healthz`, over HTTPS.
+
+Backends on the same private network as the server can publish without encryption: `PLAIN_PORT=8080` adds a second port that answers plain HTTP, as the server does without TLS. Keep that port closed to the internet, with a firewall or a security group.
 
 ### HTTP/2
 
@@ -127,7 +111,7 @@ When browsers come to the server over HTTPS but your backends publish through a 
 HTTP2=1 ./iq-stream
 ```
 
-A browser opens at most six HTTP/1.1 connections to one host, so a page following a seventh stream waits; over HTTP/2, one connection carries all of them. With HTTPS in the server, browsers that support HTTP/2 choose it and the others keep HTTP/1.1. Without TLS, the server also accepts HTTP/2 with prior knowledge (h2c) next to HTTP/1.1, for a proxy that speaks it upstream. A browser that stops reading one stream loses only that stream, never the others its connection carries. A connection that stops answering is pinged after 20 seconds and closed once the ping has waited `SEND_TIMEOUT_MS`, at least 20 seconds, for an answer, or up to 90 seconds later if its socket is full.
+A browser opens at most six HTTP/1.1 connections to one host, so a page following a seventh stream waits; over HTTP/2, one connection carries all of them. With HTTPS in the server, browsers that support HTTP/2 choose it and the others keep HTTP/1.1. Without TLS, the server also accepts HTTP/2 with prior knowledge (h2c) next to HTTP/1.1. A browser that stops reading one stream loses only that stream, never the others its connection carries. A connection that stops answering is pinged after 20 seconds and closed once the ping has waited `SEND_TIMEOUT_MS`, at least 20 seconds, for an answer, or up to 90 seconds later if its socket is full.
 
 ### Worker threads
 
@@ -145,7 +129,7 @@ By default each chunk is sent the moment it arrives. With a flush interval, chun
 
 Events are gzipped on their way to every browser that accepts it, and browsers all do: they ask for it with `Accept-Encoding`, as they do for a page, and unpack the events before `EventSource` or `fetch()` sees them. Nothing changes in your code. What an agent streams repeats itself from one event to the next, the same JSON keys and the same message id around a few new characters, and that repetition is what stays behind. In our measurements a stream of AG-UI token events left in about 15% of its size, and tokens published as bare text, which have little to repeat, in about 75%. With `FLUSH_INTERVAL_MS=50` those became 11% and 50%, since chunks that leave together are compressed together.
 
-It costs CPU on every write, between a quarter and a third more per chunk in those measurements and about a sixth more with batching, and a kilobyte of memory per browser. A proxy in front passes compressed events on as they are: streams carry `Cache-Control: no-transform`, which tells it neither to unpack them nor to compress them again.
+It costs CPU on every write, between a quarter and a third more per chunk in those measurements and about a sixth more with batching, and a kilobyte of memory per browser. Streams carry `Cache-Control: no-transform`, which tells anything on their way neither to unpack them nor to compress them again.
 
 ```bash
 COMPRESSION=0 ./iq-stream
@@ -399,7 +383,7 @@ oras cp -r --from-oci-layout iq-stream:1.1.0 registry.internal/iq-stream:1.1.0
 | `PORT` | `8080` | Port to listen on |
 | `WORKERS` | CPU count | Worker threads |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | none | Certificate chain and key: with both, HTTPS only |
-| `PLAIN_PORT` | none | With HTTPS in the server, a second port that answers plain HTTP, for a proxy on a private network |
+| `PLAIN_PORT` | none | With HTTPS in the server, a second port that answers plain HTTP, for backends on a private network |
 | `HTTP2` | `0` | `1` adds HTTP/2 |
 | `FLUSH_INTERVAL_MS` | `0` | How long a browser's chunks may wait for more, to leave together |
 | `COMPRESSION` | `1` | `0` sends events as plain text, even to the clients that accept gzip |
@@ -430,7 +414,7 @@ oras cp -r --from-oci-layout iq-stream:1.1.0 registry.internal/iq-stream:1.1.0
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `RETRY_MS` | `2000` | How long a browser waits before reconnecting |
-| `HEARTBEAT_INTERVAL_MS` | `15000` | How often a quiet connection gets a comment, so proxies keep it open |
+| `HEARTBEAT_INTERVAL_MS` | `15000` | How often a quiet connection gets a comment, so nothing on its way closes it for being idle |
 | `RETENTION_MS` | `60000` | How long a stream that ended is remembered, to answer late reconnects |
 | `SEND_TIMEOUT_MS` | `60000` | How long a browser may take none of the events waiting for it before it is let go (its connection is closed, or over HTTP/2 its stream), and how long an HTTP/2 connection may leave a ping unanswered (at least 20 seconds) |
 
