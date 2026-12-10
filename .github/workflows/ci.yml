@@ -187,8 +187,8 @@ jobs:
   # The signing key is named only in the signing-key and sign jobs, which run no third-party code
   # but cosign's installer. A runner holds every secret its job names, where any step of that job
   # could read it, so the key must never be named in the build or publish jobs, which run Docker's
-  # actions. Both jobs run in the release environment, which holds the key, accepts only version
-  # tags and waits for its reviewer's approval.
+  # actions. Both jobs run in the release environment, which holds the key and accepts only version
+  # tags.
 
   # Checked before anything is pushed, so a missing key cannot leave an unsigned release behind.
   signing-key:
