@@ -121,10 +121,6 @@ pub(super) struct Inner {
     pub(super) publisher: Option<(u64, Arc<Notify>)>,
     pub(super) subscribers: Slab<Slot>,
     released: bool,
-    /// What it sent its subscribers, as `framesOut` and `bytesOut` count it: a frame per piece,
-    /// the retry field and the terminal event included.
-    frames_out: u64,
-    bytes_out: u64,
 }
 
 pub(super) struct Slot {
@@ -163,22 +159,13 @@ impl Inner {
         })
     }
 
-    /// Counts `pieces` sent to its subscribers, each a frame of its own or the server's: frames
-    /// as they are written, the retry field as a subscriber joins, and the terminal event as the
-    /// stream closes for each subscriber with every frame, or with the frames that catch it up.
-    pub(super) fn sent(&mut self, pieces: u64, bytes: usize) {
-        self.frames_out += pieces;
-        self.bytes_out += bytes as u64;
-    }
-
-    /// Its frames in and out so far. Its app takes them over once it is released, and nothing
-    /// adds to them after that.
+    /// Its frames in so far. Its app takes them over once it is released, and nothing adds to
+    /// them after that. What goes out, its subscribers count in the app as they write it.
     fn traffic(&self) -> Traffic {
         Traffic {
             frames_in: self.history.last_id(),
             bytes_in: self.history.written(),
-            frames_out: self.frames_out,
-            bytes_out: self.bytes_out,
+            ..Traffic::default()
         }
     }
 
@@ -438,22 +425,22 @@ impl Registry {
     ) -> Subscription {
         let stream = match found {
             Found::Refused(answer) => return Subscription::Refused(answer),
-            Found::None => return self.once(&self.app_of(app_key, own), sse::gone(None)),
+            Found::None => return self.once(self.app_of(app_key, own), sse::gone(None)),
             Found::Note(ending) => {
                 let owed = owed_after_close(&ending, last_event_id);
-                return self.once(&self.app_of(app_key, own), owed);
+                return self.once(self.app_of(app_key, own), owed);
             }
             Found::Live(stream) => stream,
         };
         let mut inner = stream.inner.lock();
         if let Some(ending) = inner.ending() {
             drop(inner);
-            return self.once(&stream.app, owed_after_close(&ending, last_event_id));
+            return self.once(stream.app.clone(), owed_after_close(&ending, last_event_id));
         }
         // More frames than the stream holds: a different stream under the same id.
         if last_event_id > inner.history.last_id() {
             drop(inner);
-            return self.once(&stream.app, sse::gone(None));
+            return self.once(stream.app.clone(), sse::gone(None));
         }
         if inner.subscribers.len() as u64 >= stream.limits.max_subscribers_per_stream {
             return Subscription::Refused(stream.app.refuse(Refusal::TooManySubscribers));
@@ -475,8 +462,6 @@ impl Registry {
             cut: cut.clone(),
             id,
         });
-        // Counted as it joins, though it leaves with the first write.
-        inner.sent(1, self.retry_field.len());
         stream.app.tally.joined.fetch_add(1, Relaxed);
         drop(inner);
         Subscription::Events(SubscriberBody::live(
@@ -488,12 +473,11 @@ impl Registry {
     }
 
     /// A response answered at once: the retry field and a terminal event, one write.
-    fn once(&self, app: &App, terminal: Bytes) -> Subscription {
+    fn once(&self, app: Arc<App>, terminal: Bytes) -> Subscription {
         let mut chunk = BytesMut::with_capacity(self.retry_field.len() + terminal.len());
         chunk.extend_from_slice(&self.retry_field);
         chunk.extend_from_slice(&terminal);
-        app.tally.wrote(1, chunk.len());
-        Subscription::Events(SubscriberBody::once(chunk.freeze()))
+        Subscription::Events(SubscriberBody::once(app, chunk.freeze()))
     }
 
     /// The app of an answer given at once to a stream the registry no longer runs: its stats
@@ -676,8 +660,6 @@ impl Registry {
                 publisher: None,
                 subscribers: Slab::new(),
                 released: false,
-                frames_out: 0,
-                bytes_out: 0,
             }),
         });
         app.streams.fetch_add(1, Relaxed);
@@ -783,13 +765,6 @@ impl Registry {
             closed.notify_one();
         }
         let ending = inner.ending().expect("closed");
-        // A subscriber with every frame has done reading: its terminal event counts now, whether
-        // or not its connection takes it, as its exit counts `stream_closed`.
-        let done = inner.subscribers.iter();
-        let done = done
-            .filter(|(_, slot)| slot.cursor == ending.last_id)
-            .count();
-        inner.sent(done as u64, done * sse::terminal(&ending).len());
         tracing::info!(
             message = "stream_closed",
             app = &*stream.app.key,

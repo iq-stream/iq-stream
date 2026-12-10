@@ -94,7 +94,7 @@ impl Counters {
     }
 }
 
-/// Frames in and out, and their bytes: a running stream's own, or an app's.
+/// Frames in and out, and their bytes: an app's, or the frames in of a running stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Traffic {
     pub(crate) frames_in: u64,
@@ -136,9 +136,9 @@ pub(super) fn minute_of(unix_ms: u64) -> u64 {
     unix_ms / MINUTE_MS * MINUTE_MS
 }
 
-/// One app's counts since the server started counting it. All are rare but the traffic of its
-/// streams, which a running stream counts under its own lock and its app takes over once it is
-/// released.
+/// One app's counts since the server started counting it. All are rare but its traffic: the
+/// frames of a running stream, which the stream counts under its own lock and its app takes over
+/// once it is released, and what its subscribers are written, which they count here as it leaves.
 pub(super) struct Tally {
     /// When the server started counting the app (Unix ms).
     pub(super) since: u64,
@@ -148,8 +148,7 @@ pub(super) struct Tally {
     closed: [AtomicU64; 9],
     left: [AtomicU64; 3],
     refused: [AtomicU64; 3],
-    /// The traffic of its released streams, and the writes no stream counts: heartbeats and
-    /// answers given at once.
+    /// The frames of its released streams, and every write to its subscribers.
     frames_in: AtomicU64,
     bytes_in: AtomicU64,
     frames_out: AtomicU64,
@@ -195,18 +194,16 @@ impl Tally {
         self.refused[refusal as usize].fetch_add(1, Relaxed);
     }
 
-    /// A write no stream counts: a heartbeat, or an answer given at once.
+    /// A write to a subscriber: the frames it carries, and its size as it leaves.
     pub(super) fn wrote(&self, frames: u64, bytes: usize) {
         self.frames_out.fetch_add(frames, Relaxed);
         self.bytes_out.fetch_add(bytes as u64, Relaxed);
     }
 
-    /// The traffic of one of its streams, released.
+    /// The frames of one of its streams, released.
     pub(super) fn take_over(&self, traffic: Traffic) {
         self.frames_in.fetch_add(traffic.frames_in, Relaxed);
         self.bytes_in.fetch_add(traffic.bytes_in, Relaxed);
-        self.frames_out.fetch_add(traffic.frames_out, Relaxed);
-        self.bytes_out.fetch_add(traffic.bytes_out, Relaxed);
     }
 
     /// Its counters are about to go down from `before`: they reached at least that.
@@ -553,10 +550,9 @@ mod tests {
         tally.take_over(Traffic {
             frames_in: 4,
             bytes_in: 5,
-            frames_out: 6,
-            bytes_out: 7,
+            ..Traffic::default()
         });
-        tally.wrote(1, 1);
+        tally.wrote(6, 7);
         let reasons = [None, Some(Reason::Publisher), Some(Reason::ServerShutdown)];
         for (n, reason) in (10..).zip(reasons) {
             times(n, &|| tally.closed(reason));
@@ -576,8 +572,8 @@ mod tests {
                 traffic: Traffic {
                     frames_in: 4,
                     bytes_in: 5,
-                    frames_out: 7,
-                    bytes_out: 8,
+                    frames_out: 6,
+                    bytes_out: 7,
                 },
                 closed: [10, 11, 0, 0, 0, 0, 0, 0, 12],
                 left: [20, 21, 22],

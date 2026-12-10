@@ -1030,6 +1030,37 @@ async fn events_are_gzipped_over_http2_too() {
     assert!(events.ends_with(b"event: iq:gone\ndata: {\"outcome\":\"unknown\"}\n\n"));
 }
 
+/// What a subscriber that accepts `encodings` is sent of a stream of 20 frames, to its end.
+async fn sent_to_a_subscriber(addr: SocketAddr, id: &str, encodings: &str) -> Vec<u8> {
+    let mut conn = open(addr, &subscribe_accepting(encodings, id, None)).await;
+    // Its answer begins once it joined the stream.
+    let mut response = vec![0; 1024];
+    let read = conn.read(&mut response).await.unwrap();
+    response.truncate(read);
+    let frame = |n| format!("{{\"data\":\"token {n} of the same answer\"}}\n");
+    let lines = (0..20).map(frame).collect::<String>() + "{\"close\":\"end\"}\n";
+    let answer = send(addr, publish(id, &mint(Scope::Publish, id), "", &lines)).await;
+    assert_eq!(status(&answer), "200");
+    conn.read_to_end(&mut response).await.unwrap();
+    dechunked(&response)
+}
+
+#[tokio::test]
+async fn bytes_out_is_the_size_events_leave_with_gzipped_or_not() {
+    let addr = server(&[("STATS_KEY", STATS_KEY)]).await;
+    let out = || async {
+        let totals = json(&operator(addr, "/stats").await)["apps"][0]["totals"].clone();
+        (totals["framesOut"].clone(), totals["bytesOut"].clone())
+    };
+    // The retry field, 20 frames and the terminal event, each time.
+    let gzipped = sent_to_a_subscriber(addr, "bytes-out-gzipped-01", "gzip").await;
+    assert_eq!(out().await, (json!(22), json!(gzipped.len())));
+    let plain = sent_to_a_subscriber(addr, "bytes-out-plain-0001", "identity").await;
+    assert_eq!(out().await, (json!(44), json!(gzipped.len() + plain.len())));
+    assert_eq!(gzip_reader(&gzipped).finish().unwrap().len(), plain.len());
+    assert!(gzipped.len() * 2 < plain.len());
+}
+
 #[tokio::test]
 async fn healthz_is_ok_then_draining_during_shutdown() {
     let server = start(&[("SHUTDOWN_GRACE_MS", "300")]).await;

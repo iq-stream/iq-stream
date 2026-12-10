@@ -1434,19 +1434,19 @@ async fn every_subscriber_leaves_once_with_its_reason() {
     let app = stats_of(&registry, APP);
     assert_eq!(app["totals"]["subscribers"], 5);
     assert_eq!(app["now"]["subscribers"], 0);
-    // Each its retry field and the frame it took, but the stalled one, which took nothing; the
-    // three with every frame at the close also their terminal event, taken or not.
+    // What each took: its retry field and a frame, but the stalled one, which took nothing, and
+    // the terminal event for the one it was handed.
     let took = RETRY.len() + frame(1, "1").len();
-    let bytes = 4 * took + RETRY.len() + 3 * end(1).len();
+    let bytes = 4 * took + end(1).len();
     let totals = &app["totals"];
     assert_eq!(
         (&totals["framesOut"], &totals["bytesOut"]),
-        (&json!(12), &json!(bytes))
+        (&json!(9), &json!(bytes))
     );
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_subscriber_no_publisher_came_for_counts_its_terminal_event_unread() {
+async fn a_subscriber_no_publisher_came_for_leaves_with_its_stream_and_counts_nothing_unread() {
     let mut config = config();
     config.defaults.pending_timeout = Duration::from_secs(5);
     let registry = started(config).await;
@@ -1458,10 +1458,9 @@ async fn a_subscriber_no_publisher_came_for_counts_its_terminal_event_unread() {
     let totals = &stats_of(&registry, APP)["totals"];
     assert_eq!(totals["closed"]["publisher_timeout"], 1);
     assert_eq!(left(&registry), [0, 1, 0]);
-    let bytes = RETRY.len() + fail("publisher_timeout", 0).len();
     assert_eq!(
         (&totals["framesOut"], &totals["bytesOut"]),
-        (&json!(2), &json!(bytes))
+        (&json!(0), &json!(0))
     );
 }
 
@@ -1497,11 +1496,11 @@ async fn a_heartbeat_counts_once_written_and_never_for_a_subscriber_not_polled()
             totals["bytesOut"].as_u64().unwrap(),
         )
     };
-    // Both retry fields count when their subscribers join.
-    assert_eq!(out(&registry), (2, 26));
+    // The retry field counts for the one that took it.
+    assert_eq!(out(&registry), (1, 13));
     tokio::time::advance(Duration::from_secs(15)).await;
     assert_eq!(next(&mut reading), ": ping\n\n");
-    assert_eq!(out(&registry), (3, 34));
+    assert_eq!(out(&registry), (2, 21));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1556,7 +1555,8 @@ async fn an_idle_app_is_forgotten_an_hour_after_its_last_activity_and_a_running_
     let registry = started(config).await;
     let own = OwnLimits::default();
     let _busy = registry.publish("busy", &own, "s", None).unwrap();
-    let gone_once = || registry.subscribe("idle", &own, "s", Some("1"), &Arc::default());
+    let subscribe = || registry.subscribe("idle", &own, "s", Some("1"), &Arc::default());
+    let gone_once = || next(&mut events(subscribe()));
     let _ = gone_once();
     let since = stats_of(&registry, "idle")["since"].clone();
     wait(3599).await;

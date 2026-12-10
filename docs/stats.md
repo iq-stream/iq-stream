@@ -17,19 +17,19 @@ They are kept in memory, and nothing is stored on disk. A restart starts every c
  ┌─────────────────────────────────────┐           ┌─────────────────────────────────────────┐
  │ each running stream, under its lock │  release  │ Tally: totals since `since`             │
  │   frames and bytes in: its history  ├──────────▶│   streams, publishes, subscribers,      │
- │   frames and bytes out: two numbers │  (table   │   closed, left, refused, traffic of its │
- │   a write of frames adds to         │   lock)   │   released streams, heartbeats and      │
- └─────────────────────────────────────┘           │   answers given at once                 │
-                                                   │ the highest its counters reached, and   │
-                                                   │ the last five closed minutes            │
+ └─────────────────────────────────────┘  (table   │   closed, left, refused, frames of its  │
+ ┌─────────────────────────────────────┐   lock)   │   released streams, and every write to  │
+ │ each subscriber, as it writes       │           │   its subscribers                       │
+ │   frames and bytes out, as sent     ├──────────▶│ the highest its counters reached, and   │
+ └─────────────────────────────────────┘           │ the last five closed minutes            │
                                                    └────────────────────┬────────────────────┘
                      GET /stats, GET /metrics (STATS_KEY) ◀── Registry::stats
                        GET /healthz (an app's health key) ◀─────────────┘
 ```
 
 1. **Counting where things happen.** The registry ([`registry.rs`](../src/stream/registry.rs)) counts each app's activity as it happens: a stream opened, a publish, a subscriber joined or gone, a stream closed, a request refused. Those are rare, and each is one atomic add on the app's tally ([`stats.rs`](../src/stream/stats.rs)).
-2. **Traffic under the stream's own lock.** Frames and bytes in are the stream's history itself, so a published frame costs the stats nothing. A write of frames to a subscriber adds to two plain numbers of its stream, under the lock the write already holds, and so does a stream's close for the terminal event of each subscriber with every frame; a heartbeat, or an answer given at once, is two atomic adds on the app's tally, one for its frame and one for its bytes. When a stream is released, its app takes its traffic over, under the table lock that removes it.
-3. **Exact answers.** A read copies the tally of each app it reports, and the list of that app's running streams, under that same table lock, then adds each running stream's traffic under its own lock. So each stream counts once, running or released, and a read never comes out lower than the one before. There is no report step: answers are exact as of the read.
+2. **Traffic where it moves.** Frames and bytes in are the stream's history itself, so a published frame costs the stats nothing; when a stream is released, its app takes them over, under the table lock that removes it. Frames and bytes out are counted by each subscriber ([`subscriber.rs`](../src/stream/subscriber.rs)) as it hands a write to its connection, after compression, so the bytes are those that leave: two atomic adds on the app's tally per write, one for its frames and one for its bytes. Nothing is counted ahead of its write, so what a connection never takes never counts.
+3. **Exact answers.** A read copies the tally of each app it reports, and the list of that app's running streams, under that same table lock, then adds each running stream's frames under its own lock. So each stream counts once, running or released, and a read never comes out lower than the one before. There is no report step: answers are exact as of the read.
 4. **Answers that change nothing.** Reading never resets anything. Two readers, or a retried request, get the same numbers.
 
 ## `GET /stats`
@@ -107,8 +107,8 @@ Dates are ISO 8601 in UTC, to the millisecond. `apps` is a list of objects, each
 | `frames` | Frames published (lines with `data`), not counting refused ones or keepalives |
 | `bytesIn` | Size of those frames as subscribers receive them: their SSE text, with the `id:`, `event:` and `data:` lines |
 | `subscribers` | Subscribers that connected to a running stream and got its events. A request answered at once, such as `204`, `iq:gone`, or a terminal event for a stream already closed, is not counted |
-| `framesOut` | Frames written to subscribers' connections, replays after a reconnect included, and the server's own writes to them, one each: the `retry` field a subscriber gets first (counted as it joins), every heartbeat, every terminal event (counted when the stream closes for a subscriber that has every frame by then, whether or not its connection takes it, else in the write that catches it up), and every answer given at once, such as `iq:gone`. Together with `bytesOut`, it covers all the SSE text subscribers are sent. A heartbeat is counted when it is written, as frames are: one whose client stopped reading stops getting them once its connection's buffers are full |
-| `bytesOut` | Size of what `framesOut` counts: the frames as `bytesIn` counts them, and the server's own writes as they are sent. It is the size of the SSE text: HTTP and TLS framing are not counted, and neither is what compression saves for the clients that accept gzip |
+| `framesOut` | Frames written to subscribers' connections, replays after a reconnect included, and the server's own writes to them, one each: the `retry` field a subscriber gets first, every heartbeat, every terminal event, and every answer given at once, such as `iq:gone`. Each counts when it is written, so nothing counts for a subscriber that takes nothing: one whose client stopped reading gets no more heartbeats once its connection's buffers are full, and a terminal event its connection never takes is not counted |
+| `bytesOut` | Size of those writes as they leave the server: the bodies of the responses, after compression for the clients that accept gzip, with the few bytes that open and end a gzip stream. For a client that takes plain text, it is the size of the SSE text, as `bytesIn` counts frames. What carries the bodies is not counted: HTTP headers and framing, TLS, TCP/IP. Whoever reads the stats adds those for its own stack |
 | `closed` | Streams closed, one key per way a stream can end (below). Their sum is the streams that closed |
 | `left` | Subscribers gone, one key per reason (below). Their sum is the subscribers that left |
 | `refused` | New streams and new subscribers refused, one key per reason (below) |

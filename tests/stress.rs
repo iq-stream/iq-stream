@@ -58,10 +58,9 @@ struct Cues {
     /// A permit per subscriber once it made the connections that must come before the close.
     connected: Semaphore,
     closed: Semaphore,
-    /// What its subscribers' bodies yielded: the pieces (retry fields, frames, terminal events),
-    /// the terminal events among them, and the bytes.
+    /// What its subscribers' bodies yielded: the pieces (retry fields, frames, terminal events)
+    /// and the bytes.
     pieces: AtomicU64,
-    terminals: AtomicU64,
     bytes: AtomicU64,
 }
 
@@ -71,7 +70,6 @@ fn cues() -> Arc<Cues> {
         connected: Semaphore::new(0),
         closed: Semaphore::new(0),
         pieces: AtomicU64::new(0),
-        terminals: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
     })
 }
@@ -214,12 +212,7 @@ where
         let chunk = std::str::from_utf8(&chunk).unwrap();
         let starts = |line: &&str| line.starts_with("id: ") || line.starts_with("retry: ");
         let pieces = chunk.split('\n').filter(starts).count() as u64;
-        let terminals = chunk
-            .split('\n')
-            .filter(|line| *line == "id: closed")
-            .count() as u64;
         cues.pieces.fetch_add(pieces, Relaxed);
-        cues.terminals.fetch_add(terminals, Relaxed);
         cues.bytes.fetch_add(chunk.len() as u64, Relaxed);
         text.push_str(chunk);
         let events = complete(&text);
@@ -437,33 +430,17 @@ async fn many_streams_at_once(flush_interval: Option<Duration>) {
     );
     let joined = totals["subscribers"].as_u64().unwrap();
     assert_eq!(sum(&totals["left"]), joined);
-    let (mut pieces, mut terminals, mut bytes) = (0, 0, 0);
+    let (mut pieces, mut bytes) = (0, 0);
     for cues in all_cues.lock().iter() {
         pieces += cues.pieces.load(Relaxed);
-        terminals += cues.terminals.load(Relaxed);
         bytes += cues.bytes.load(Relaxed);
     }
-    // An answer given at once is one write, of a retry field and a terminal event. A subscriber
-    // that ended counts one terminal event: when the stream closed if it had every frame then,
-    // taken or not, else in the write that caught it up.
-    let stream_closed = totals["left"]["stream_closed"].as_u64().unwrap();
-    assert_eq!(
-        totals["framesOut"].as_u64().unwrap(),
-        pieces - terminals + stream_closed
-    );
-    // So the bytes are those taken, and those of the terminal events never taken: `iq:end` or
-    // `iq:fail`, as their stream closed.
+    // What the bodies yielded is what counts, and nothing else. An answer given at once counts
+    // one frame for its write, of a retry field and a terminal event.
     let once = connects.load(Relaxed) - joined;
-    let untaken = stream_closed - (terminals - once);
-    let extra = totals["bytesOut"].as_u64().unwrap() - bytes;
-    let (end, fail) = (
-        terminal(0, FRAMES).len() as u64,
-        terminal(1, FRAMES).len() as u64,
-    );
-    let fits = (0..=untaken).any(|ends| ends * end + (untaken - ends) * fail == extra);
-    assert!(
-        fits,
-        "{extra} bytes more than taken, for {untaken} terminal events"
+    assert_eq!(
+        (&totals["framesOut"], &totals["bytesOut"]),
+        (&json!(pieces - once), &json!(bytes))
     );
 
     // Every stream slot, subscriber and byte came back: the run fits again, exactly, and no more.

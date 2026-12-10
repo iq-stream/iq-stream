@@ -1,17 +1,12 @@
-//! Gzip for event streams (`Content-Encoding: gzip`), without a compressor per subscriber. Every
-//! subscriber served on a thread shares its compressor: before each write, the compressor is reset
-//! and given the last bytes that subscriber was sent, so the write can refer back to them and
+//! Gzip for a subscriber's writes (`Content-Encoding: gzip`), without a compressor per subscriber.
+//! Every subscriber served on a thread shares its compressor: before each write, the compressor is
+//! reset and given the last bytes that subscriber was sent, so the write can refer back to them and
 //! carry only what is new. A subscriber's writes, end to end, are one gzip stream (RFC 1952).
 
 use std::cell::RefCell;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use flate2::{Compress, Compression, Crc, FlushCompress};
-use http_body::{Body, Frame};
-
-use crate::stream::SubscriberBody;
 
 /// Deflate, with no file name, no time and no system.
 const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
@@ -28,45 +23,9 @@ thread_local! {
         RefCell::new((Compress::new(Compression::fast(), false), Vec::new()));
 }
 
-/// A subscriber's events, gzipped for a client that accepts it.
-pub(super) struct Events {
-    body: SubscriberBody,
-    gzip: Option<Gzip>,
-}
-
-impl Events {
-    pub(super) fn new(body: SubscriberBody, gzipped: bool) -> Self {
-        Self {
-            body,
-            gzip: gzipped.then(Gzip::default),
-        }
-    }
-}
-
-impl Body for Events {
-    type Data = Bytes;
-    type Error = <SubscriberBody as Body>::Error;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        let frame = ready!(Pin::new(&mut this.body).poll_frame(cx));
-        let Some(gzip) = &mut this.gzip else {
-            return Poll::Ready(frame);
-        };
-        Poll::Ready(match frame {
-            Some(frame) => Some(frame.map(|frame| frame.map_data(|chunk| gzip.write(&chunk)))),
-            // The events ended: so does the gzip stream, once.
-            None => this.gzip.take().map(|gzip| Ok(Frame::data(gzip.end()))),
-        })
-    }
-}
-
 /// One subscriber's gzip stream.
 #[derive(Default)]
-struct Gzip {
+pub(super) struct Gzip {
     /// The last bytes sent, [`REMEMBERED`] at most.
     recent: Vec<u8>,
     /// The checksum and the length of everything sent, which end the stream.
@@ -76,7 +35,7 @@ struct Gzip {
 impl Gzip {
     /// The next bytes of the stream: `chunk` compressed, whole, so that the client can read it as
     /// soon as it arrives.
-    fn write(&mut self, chunk: &[u8]) -> Bytes {
+    pub(super) fn write(&mut self, chunk: &[u8]) -> Bytes {
         let compressed = DEFLATE.with_borrow_mut(|(deflate, out)| {
             out.clear();
             let nothing_sent = self.recent.is_empty();
@@ -118,7 +77,7 @@ impl Gzip {
 
     /// The end of the stream: a last, empty block, then the checksum and the length of
     /// everything sent.
-    fn end(self) -> Bytes {
+    pub(super) fn end(self) -> Bytes {
         let checksum = self.checksum.sum().to_le_bytes();
         let length = self.checksum.amount().to_le_bytes();
         Bytes::from([&LAST_BLOCK[..], &checksum, &length].concat())

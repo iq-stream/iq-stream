@@ -1,17 +1,19 @@
 //! A subscriber: the body of an SSE response. Its connection polls it only when it can take more
 //! bytes; it then pulls the frames it has yet to send from the history, or leaves its waker with
-//! the stream, so each client is written to exactly as fast as it reads.
+//! the stream, so each client is written to exactly as fast as it reads. What it writes counts in
+//! its app's stats as it leaves, at the size it leaves with.
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http_body::{Body, Frame};
 use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
-use super::registry::{Registry, State, Stream};
+use super::gzip::Gzip;
+use super::registry::{App, Registry, State, Stream};
 use super::sse;
 
 /// The most bytes one write catching up on the history takes.
@@ -19,13 +21,23 @@ const BATCH_BYTES: usize = 64 * 1024;
 /// Events held for a flush interval leave at once when they reach this size.
 const FLUSH_BYTES: usize = 16 * 1024;
 
-pub struct SubscriberBody(Kind);
+pub struct SubscriberBody {
+    kind: Kind,
+    /// Its stats count what the body writes.
+    app: Arc<App>,
+    /// The gzip stream its writes make, for a client that accepts it.
+    gzip: Option<Gzip>,
+}
 
 enum Kind {
     /// Answered at once: the retry field and a terminal event.
     Once(Option<Bytes>),
     Live(Box<Live>),
 }
+
+/// A write, and the pieces `framesOut` counts in it: each frame, the retry field, a heartbeat, the
+/// terminal event.
+type Write = (u64, Bytes);
 
 /// Ends the body of a subscriber the server let go of: without the terminal event, `EventSource`
 /// reconnects and learns what it missed.
@@ -61,8 +73,12 @@ struct Live {
 }
 
 impl SubscriberBody {
-    pub(super) fn once(chunk: Bytes) -> Self {
-        Self(Kind::Once(Some(chunk)))
+    pub(super) fn once(app: Arc<App>, chunk: Bytes) -> Self {
+        Self {
+            kind: Kind::Once(Some(chunk)),
+            app,
+            gzip: None,
+        }
     }
 
     pub(super) fn live(
@@ -80,18 +96,28 @@ impl SubscriberBody {
             .config
             .flush_interval
             .map(|i| (i, now, Box::pin(tokio::time::sleep_until(now))));
-        Self(Kind::Live(Box::new(Live {
-            registry,
-            stream,
-            slot,
-            id,
-            cursor,
-            first,
-            heartbeat,
-            flush,
-            ended: false,
-            done: false,
-        })))
+        Self {
+            app: stream.app.clone(),
+            gzip: None,
+            kind: Kind::Live(Box::new(Live {
+                registry,
+                stream,
+                slot,
+                id,
+                cursor,
+                first,
+                heartbeat,
+                flush,
+                ended: false,
+                done: false,
+            })),
+        }
+    }
+
+    /// Gzips its writes, for a client that accepts it and is told `Content-Encoding: gzip`.
+    pub(crate) fn gzipped(mut self) -> Self {
+        self.gzip = Some(Gzip::default());
+        self
     }
 }
 
@@ -103,15 +129,28 @@ impl Body for SubscriberBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, TooSlow>>> {
-        match &mut self.get_mut().0 {
-            Kind::Once(chunk) => Poll::Ready(chunk.take().map(|c| Ok(Frame::data(c)))),
-            Kind::Live(live) => live.poll(cx),
-        }
+        let this = self.get_mut();
+        let write = match &mut this.kind {
+            Kind::Once(chunk) => chunk.take().map(|chunk| Ok((1, chunk))),
+            Kind::Live(live) => ready!(live.poll(cx)),
+        };
+        let (pieces, sent) = match (write, &mut this.gzip) {
+            (Some(Err(too_slow)), _) => return Poll::Ready(Some(Err(too_slow))),
+            (Some(Ok(plain)), None) => plain,
+            (Some(Ok((pieces, chunk))), Some(gzip)) => (pieces, gzip.write(&chunk)),
+            // The events ended: so does the gzip stream, once, with bytes that are no frame.
+            (None, gzip) => match gzip.take() {
+                Some(gzip) => (0, gzip.end()),
+                None => return Poll::Ready(None),
+            },
+        };
+        this.app.tally.wrote(pieces, sent.len());
+        Poll::Ready(Some(Ok(Frame::data(sent))))
     }
 }
 
 impl Live {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, TooSlow>>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Write, TooSlow>>> {
         if self.ended && !self.done {
             self.leave();
         }
@@ -159,16 +198,9 @@ impl Live {
             // Every frame written, and the stream closed: the terminal event, and the end.
             let finished = closed && self.cursor == last_id;
             let terminal = finished.then(|| sse::terminal(&inner.ending().expect("closed")));
-            let frames_written = frames.len() as u64;
+            let pieces =
+                u64::from(self.first.is_some()) + frames.len() as u64 + u64::from(finished);
             let chunk = chunk(self.first.take(), frames, terminal);
-            // The retry field was counted when the subscriber joined, and the terminal event when
-            // the stream closed, if every frame had been written to it by then.
-            if frames_written > 0 {
-                inner.sent(
-                    frames_written + u64::from(finished),
-                    chunk.len() - first_len,
-                );
-            }
             inner.subscribers[self.slot].wrote(self.cursor);
             drop(inner);
             self.ended = finished;
@@ -178,7 +210,7 @@ impl Live {
             {
                 *hold_until = Instant::now() + *interval;
             }
-            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+            return Poll::Ready(Some(Ok((pieces, chunk))));
         }
         // Caught up with a running stream: wait for the next frame, or the next heartbeat.
         let slot = &mut inner.subscribers[self.slot];
@@ -186,8 +218,7 @@ impl Live {
         set_waker(&mut slot.waker, cx);
         drop(inner);
         if self.heartbeat.poll_tick(cx).is_ready() {
-            self.stream.app.tally.wrote(1, sse::PING.len());
-            return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(sse::PING)))));
+            return Poll::Ready(Some(Ok((1, Bytes::from_static(sse::PING)))));
         }
         Poll::Pending
     }

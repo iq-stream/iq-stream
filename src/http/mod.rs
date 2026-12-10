@@ -2,7 +2,6 @@
 //! worker thread is free. HTTP/1.1 publishes are read by the server itself (see `http1`), every
 //! other request by hyper.
 
-mod gzip;
 mod handler;
 mod http1;
 mod routes;

@@ -3,6 +3,7 @@
 //! to a [`PublishSession`] and streams each [`SubscriberBody`] to its client.
 
 mod frame;
+mod gzip;
 mod history;
 mod publish;
 mod registry;

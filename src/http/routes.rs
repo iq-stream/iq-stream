@@ -13,15 +13,15 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, Uri};
 use tokio::sync::Notify;
 
-use super::gzip::Events;
 use super::handler::{Handover, Outcome, StreamRequest};
 use super::{State, stats};
 use crate::auth::{Denied, Grant, Scope};
 use crate::stream::{
-    Answer, Found, NewStream, PublishSession, Subscription, parse_event_id, resume_point,
+    Answer, Found, NewStream, PublishSession, SubscriberBody, Subscription, parse_event_id,
+    resume_point,
 };
 
-pub(super) type Body = Either<Full<Bytes>, Events>;
+pub(super) type Body = Either<Full<Bytes>, SubscriberBody>;
 
 /// What the body of a publish gives at each read.
 pub(super) enum Next {
@@ -434,7 +434,8 @@ fn events(subscription: Subscription, gzipped: bool) -> Response<Body> {
         Subscription::NoContent => empty(204),
         Subscription::Refused(answer) => json(answer),
         Subscription::Events(events) => {
-            let mut response = Response::new(Either::Right(Events::new(events, gzipped)));
+            let events = if gzipped { events.gzipped() } else { events };
+            let mut response = Response::new(Either::Right(events));
             let headers = response.headers_mut();
             headers.insert(
                 header::CONTENT_TYPE,
