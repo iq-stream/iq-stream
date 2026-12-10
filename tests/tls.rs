@@ -22,15 +22,24 @@ use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig, NamedGroup, RootCertStore};
 
 type Pair = CertifiedKey<KeyPair>;
 
 /// A self-signed certificate for `localhost`, and its key.
 fn pair() -> Pair {
     rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap()
+}
+
+/// A self-signed certificate for `localhost` whose key is the kind `algorithm` signs with.
+fn pair_with(algorithm: &'static rcgen::SignatureAlgorithm) -> Pair {
+    let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let signing_key = KeyPair::generate_for(algorithm).unwrap();
+    let cert = params.self_signed(&signing_key).unwrap();
+    CertifiedKey { cert, signing_key }
 }
 
 /// A certificate and a key in a directory of the test's own, removed when dropped.
@@ -97,11 +106,25 @@ async fn startup_error(settings: &[(&str, &str)]) -> String {
 
 /// A TLS connection to `addr` that trusts the certificates of `trusted` and offers `alpn`.
 async fn tls(addr: SocketAddr, trusted: &[&Pair], alpn: &[&str]) -> TlsStream<TcpStream> {
+    tls_offering(aws_lc_rs::DEFAULT_KX_GROUPS, addr, trusted, alpn).await
+}
+
+/// The same, from a client that offers the key exchanges `groups`, the one it prefers first.
+async fn tls_offering(
+    groups: &[&'static dyn SupportedKxGroup],
+    addr: SocketAddr,
+    trusted: &[&Pair],
+    alpn: &[&str],
+) -> TlsStream<TcpStream> {
     let mut roots = RootCertStore::empty();
     for pair in trusted {
         roots.add(pair.cert.der().clone()).unwrap();
     }
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let provider = CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..aws_lc_rs::default_provider()
+    };
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -112,6 +135,17 @@ async fn tls(addr: SocketAddr, trusted: &[&Pair], alpn: &[&str]) -> TlsStream<Tc
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .unwrap()
+}
+
+/// The key exchange the server agrees on with a client that offers `groups`.
+async fn key_exchange(
+    addr: SocketAddr,
+    trusted: &Pair,
+    groups: &[&'static dyn SupportedKxGroup],
+) -> NamedGroup {
+    let connection = tls_offering(groups, addr, &[trusted], &[]).await;
+    let agreed = connection.get_ref().1.negotiated_key_exchange_group();
+    agreed.unwrap().name()
 }
 
 /// The certificate a new handshake gets.
@@ -202,6 +236,44 @@ async fn https_serves_http1() {
         body_json(answer).await,
         json!({"stream": id, "lastEventId": 1, "closed": true, "outcome": "end"})
     );
+}
+
+#[tokio::test]
+async fn the_key_exchange_is_post_quantum_for_a_client_that_prefers_it_and_classical_otherwise() {
+    let pair = pair();
+    let files = Files::new("key-exchange", &pair, &pair);
+    let addr = https(&files, &[]).await;
+    assert_eq!(
+        key_exchange(addr, &pair, &[X25519MLKEM768, X25519]).await,
+        NamedGroup::X25519MLKEM768
+    );
+    assert_eq!(
+        key_exchange(addr, &pair, &[X25519]).await,
+        NamedGroup::X25519
+    );
+}
+
+#[tokio::test]
+async fn certificates_with_rsa_ecdsa_and_ed25519_keys_are_served() {
+    let kinds = [
+        ("rsa", &rcgen::PKCS_RSA_SHA256),
+        ("ecdsa-p256", &rcgen::PKCS_ECDSA_P256_SHA256),
+        ("ecdsa-p384", &rcgen::PKCS_ECDSA_P384_SHA384),
+        ("ed25519", &rcgen::PKCS_ED25519),
+    ];
+    for (kind, algorithm) in kinds {
+        let pair = pair_with(algorithm);
+        let files = Files::new(kind, &pair, &pair);
+        let addr = https(&files, &[]).await;
+        assert_eq!(presented(addr, &[&pair]).await, *pair.cert.der(), "{kind}");
+    }
+}
+
+/// Redis over TLS leaves the choice of the TLS engine to the library, which can make it only
+/// while a single one is built in: with a second, which a dependency's feature can bring, it panics.
+#[test]
+fn a_single_tls_engine_is_built_in() {
+    let _ = ClientConfig::builder();
 }
 
 #[tokio::test]

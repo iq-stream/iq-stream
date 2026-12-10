@@ -99,6 +99,8 @@ HTTP2=1 PORT=443 ./iq-stream
 
 `HTTP2=1` lets a browser follow all its streams over one connection (see [HTTP/2](#http2)). To get the certificate from Let's Encrypt, `certbot certonly --standalone -d stream.example.com` answers its challenge on port 80, which the server leaves free.
 
+With a client that prefers it, as current browsers do, the key exchange is post-quantum (`X25519MLKEM768`), which protects what is recorded off the wire today from a quantum computer later. Other clients get the classical exchange they ask for. There is nothing to set, and your certificate stays the one you have.
+
 Your ACME client renews the files; the server needs no restart. It compares them with what it loaded every minute, and at once on `SIGHUP`, so a renewal hook can run `kill -HUP <pid>`. New connections get the new certificate and open ones keep theirs. A pair it cannot use, such as a new key next to the old certificate halfway through a renewal, is logged as `certificate_reload_failed` and the current certificate stays. Binding port 443 as a non-root user needs `setcap 'cap_net_bind_service=+ep' iq-stream`.
 
 In your own account on a cloud provider, the server can also sit behind the provider's network load balancer, such as AWS's Network Load Balancer or Google Cloud's passthrough Network Load Balancer, with this one server as its target, since a stream's publish and its subscribers must reach the same server (see [Run several servers](#run-several-servers)). A TCP listener on port 443 forwards each connection to the server still encrypted, so the server keeps its certificate and everything above holds. Point the load balancer's health check at `/healthz`, over HTTPS.

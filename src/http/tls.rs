@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
@@ -160,7 +160,7 @@ pub(super) fn acceptor(
     key_file: PathBuf,
     http2: bool,
 ) -> Result<(TlsAcceptor, Arc<Certificate>), String> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let files = read(&cert_file, &key_file)?;
     let current = RwLock::new((Arc::new(parse(&files, &provider)?), files));
     let certificate = Arc::new(Certificate {
@@ -179,7 +179,7 @@ pub(super) fn acceptor(
         false => vec![b"http/1.1".to_vec()],
     };
     // Session tickets let a browser that reconnects skip the full handshake, and cost no memory.
-    config.ticketer = ring::Ticketer::new().map_err(|e| e.to_string())?;
+    config.ticketer = aws_lc_rs::Ticketer::new().map_err(|e| e.to_string())?;
     let reloading = certificate.clone();
     tokio::spawn(async move {
         let mut hangup = signal(SignalKind::hangup()).expect("a SIGHUP handler");
