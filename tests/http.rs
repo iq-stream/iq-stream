@@ -948,7 +948,7 @@ async fn event_streams_carry_their_content_type_and_cache_control() {
     );
     assert_eq!(
         header(&head, "cache-control"),
-        Some("no-cache, no-transform")
+        Some("no-cache, no-store, no-transform")
     );
 }
 

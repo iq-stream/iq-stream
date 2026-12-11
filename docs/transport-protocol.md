@@ -54,6 +54,8 @@ A `POST` without the header may open the stream, as the first one does. A header
 
 When the request's `Accept-Encoding` lists `gzip`, a `200` stream is gzipped and says so with `Content-Encoding: gzip`, unless the server has `COMPRESSION=0`. Every write is flushed whole, so each event can be read as it arrives, and the events are the same once unpacked. Browsers send the header and unpack the stream themselves, for `EventSource` as for `fetch()`; a client that does not send it, or sends `gzip;q=0`, gets plain text. Answers with another status are never compressed.
 
+A `200` stream carries `Cache-Control: no-cache, no-store, no-transform`. `no-store` keeps it out of the browser's cache when a page reads it with `fetch()`, which would otherwise keep the answer; `EventSource` never stores one. `no-transform` tells anything on its way neither to unpack it nor to compress it again.
+
 ### HTTP status
 
 | Status | Meaning |

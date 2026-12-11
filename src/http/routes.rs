@@ -441,9 +441,10 @@ fn events(subscription: Subscription, gzipped: bool) -> Response<Body> {
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream; charset=utf-8"),
             );
+            // no-store: a browser that reads a stream with fetch() would keep the answer in its cache.
             headers.insert(
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache, no-transform"),
+                HeaderValue::from_static("no-cache, no-store, no-transform"),
             );
             if gzipped {
                 headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
