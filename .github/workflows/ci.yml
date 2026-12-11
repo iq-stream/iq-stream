@@ -21,7 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   # The published image, named here rather than taken from the repository's name, so that renaming
   # the repository does not move it.
-  IMAGE: ghcr.io/neuron-core/iq-stream
+  IMAGE: ghcr.io/iq-stream/iq-stream
 
 jobs:
   fmt:

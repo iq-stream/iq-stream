@@ -32,7 +32,7 @@ jobs:
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           # ci.yml's IMAGE.
-          image-ref: ghcr.io/neuron-core/iq-stream:latest
+          image-ref: ghcr.io/iq-stream/iq-stream:latest
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'

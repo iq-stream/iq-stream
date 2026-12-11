@@ -313,10 +313,10 @@ A server keeps its streams in its own memory, so a stream's publish and its subs
 
 ## Docker
 
-Each release publishes the server's image for `linux/amd64` and `linux/arm64` to the GitHub Container Registry, as `ghcr.io/neuron-core/iq-stream`:
+Each release publishes the server's image for `linux/amd64` and `linux/arm64` to the GitHub Container Registry, as `ghcr.io/iq-stream/iq-stream`:
 
 ```bash
-docker run -d --name iq-stream --restart unless-stopped --env-file .env -p 8080:8080 ghcr.io/neuron-core/iq-stream:latest
+docker run -d --name iq-stream --restart unless-stopped --env-file .env -p 8080:8080 ghcr.io/iq-stream/iq-stream:latest
 ```
 
 | Tag | Points to |
@@ -345,7 +345,7 @@ docker run -d --name iq-stream --restart unless-stopped --env-file .env -p 8080:
 Each release is signed, and carries an SBOM (SPDX) and a SLSA provenance record for every platform. Check the signature with [cosign](https://github.com/sigstore/cosign) against `cosign.pub`, at the root of this repository:
 
 ```bash
-cosign verify --key cosign.pub ghcr.io/neuron-core/iq-stream:latest
+cosign verify --key cosign.pub ghcr.io/iq-stream/iq-stream:latest
 ```
 
 Each platform's image is signed too, so a single-platform copy verifies the same way. On a network without access to Sigstore's public transparency log, add `--insecure-ignore-tlog=true`. The signature is still checked against the key; only the log lookup is skipped.
@@ -353,20 +353,20 @@ Each platform's image is signed too, so a single-platform copy verifies the same
 The SBOM lists the crates the server is built from, with their versions, and the packages of the Debian base. Read it, or the provenance, with Docker:
 
 ```bash
-docker buildx imagetools inspect ghcr.io/neuron-core/iq-stream:latest --format '{{ json (index .SBOM "linux/amd64").SPDX }}' > iq-stream.spdx.json
-docker buildx imagetools inspect ghcr.io/neuron-core/iq-stream:latest --format '{{ json (index .Provenance "linux/amd64").SLSA }}'
+docker buildx imagetools inspect ghcr.io/iq-stream/iq-stream:latest --format '{{ json (index .SBOM "linux/amd64").SPDX }}' > iq-stream.spdx.json
+docker buildx imagetools inspect ghcr.io/iq-stream/iq-stream:latest --format '{{ json (index .Provenance "linux/amd64").SLSA }}'
 ```
 
 To mirror the image into another registry, use [oras](https://oras.land): unlike `docker pull` and `docker push`, it copies the signatures, SBOM and provenance along with the image. The copy keeps the same digest, so it verifies with the same command:
 
 ```bash
-oras cp -r ghcr.io/neuron-core/iq-stream:latest registry.example.com/iq-stream:latest
+oras cp -r ghcr.io/iq-stream/iq-stream:latest registry.example.com/iq-stream:latest
 ```
 
 For an air-gapped network, copy the image into a folder, carry the folder across, and push it from there:
 
 ```bash
-oras cp -r ghcr.io/neuron-core/iq-stream:latest --to-oci-layout iq-stream:latest
+oras cp -r ghcr.io/iq-stream/iq-stream:latest --to-oci-layout iq-stream:latest
 ```
 
 ```bash

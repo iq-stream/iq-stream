@@ -5,7 +5,7 @@ version = "1.1.1"
 edition = "2024"
 rust-version = "1.94"
 license = "BUSL-1.1"
-repository = "https://github.com/neuron-core/iq-stream"
+repository = "https://github.com/iq-stream/iq-stream"
 publish = false
 
 [features]

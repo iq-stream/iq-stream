@@ -34,7 +34,7 @@ The levels were 100, 300, 600, 1,000, 2,000, 2,500 and 3,000 concurrent runs, an
 
 | Server | Version | Image |
 | --- | --- | --- |
-| IQ | 1.0.0, with `FLUSH_INTERVAL_MS=50` | `ghcr.io/neuron-core/iq-stream:1.0.0`, the release's image rather than one built from the working tree |
+| IQ | 1.0.0, with `FLUSH_INTERVAL_MS=50` | the release's image rather than one built from the working tree |
 | Mercure, with and without history | 1.1.6 | `dunglas/mercure:v1.1.6`, with its default transport, Bolt, and with `transport local` |
 | Laravel Reverb | 1.15.0, on Laravel 13.46.0 and PHP 8.3.37 with ext-uv and OPcache JIT | built from [`servers/reverb`](servers/reverb/Dockerfile) |
 | Soketi | 1.6 | `quay.io/soketi/soketi:1.6-16-debian` |

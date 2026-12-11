@@ -10,7 +10,7 @@ By contributing to this project (e.g., submitting a Pull Request), you agree to 
 
 ## Releasing
 
-A version tag publishes the server's Docker image, built from the [`Dockerfile`](Dockerfile), to `ghcr.io/neuron-core/iq-stream`. Its name is set in [`ci.yml`](.github/workflows/ci.yml) and [`scan.yml`](.github/workflows/scan.yml), not taken from the repository's name, so renaming the repository does not change it.
+A version tag publishes the server's Docker image, built from the [`Dockerfile`](Dockerfile), to `ghcr.io/iq-stream/iq-stream`. Its name is set in [`ci.yml`](.github/workflows/ci.yml) and [`scan.yml`](.github/workflows/scan.yml), not taken from the repository's name, so renaming the repository does not change it.
 
 The tag is the version in `Cargo.toml`, with or without a `v` (`1.0.1` and `v1.0.1` both work): the binary and its SBOM carry that version, so a tag that names another one fails before anything is pushed. Set `version` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, regenerate [`THIRD-PARTY-NOTICES`](#third-party-notices), and commit the three. Then tag that commit and push the tag, or create a GitHub release, which creates its tag:
 
@@ -30,8 +30,8 @@ CI signs each release with a cosign key kept in the secrets of the `release` env
 ```bash
 cd "$(mktemp -d /dev/shm/cosign-XXXXXX)"
 cosign generate-key-pair
-gh secret set COSIGN_PRIVATE_KEY --env release --repo neuron-core/iq-stream < cosign.key
-gh secret set COSIGN_PASSWORD --env release --repo neuron-core/iq-stream
+gh secret set COSIGN_PRIVATE_KEY --env release --repo iq-stream/iq-stream < cosign.key
+gh secret set COSIGN_PASSWORD --env release --repo iq-stream/iq-stream
 rm cosign.key
 ```
 
