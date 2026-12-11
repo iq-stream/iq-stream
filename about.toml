@@ -7,3 +7,24 @@ ignore-build-dependencies = true
 ignore-dev-dependencies = true
 # The server itself (publish = false in Cargo.toml), whose license is LICENSE.
 private = { ignore = true }
+
+# The TLS engine's two crates each keep all their licenses in one LICENSE file, with the names of
+# the copyright holders those licenses ask every copy to carry. cargo-about cannot read such a file
+# and prints a license with blanks for the names, so each file is named here. Once a crate is
+# upgraded and its file changes, the checksum (the file's sha256sum) no longer matches: cargo-about
+# then only warns of a "checksum mismatch" and prints the blanks again.
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
