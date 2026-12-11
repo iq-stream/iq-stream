@@ -25,7 +25,11 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
 use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, NamedGroup, RootCertStore};
+use tokio_rustls::rustls::version::TLS12;
+use tokio_rustls::rustls::{
+    ClientConfig, DEFAULT_VERSIONS, NamedGroup, ProtocolVersion, RootCertStore,
+    SupportedProtocolVersion,
+};
 
 type Pair = CertifiedKey<KeyPair>;
 
@@ -106,12 +110,15 @@ async fn startup_error(settings: &[(&str, &str)]) -> String {
 
 /// A TLS connection to `addr` that trusts the certificates of `trusted` and offers `alpn`.
 async fn tls(addr: SocketAddr, trusted: &[&Pair], alpn: &[&str]) -> TlsStream<TcpStream> {
-    tls_offering(aws_lc_rs::DEFAULT_KX_GROUPS, addr, trusted, alpn).await
+    let groups = aws_lc_rs::DEFAULT_KX_GROUPS;
+    tls_offering(groups, DEFAULT_VERSIONS, addr, trusted, alpn).await
 }
 
-/// The same, from a client that offers the key exchanges `groups`, the one it prefers first.
+/// The same, from a client that offers the key exchanges `groups`, the one it prefers first, and
+/// the TLS versions `versions`.
 async fn tls_offering(
     groups: &[&'static dyn SupportedKxGroup],
+    versions: &[&'static SupportedProtocolVersion],
     addr: SocketAddr,
     trusted: &[&Pair],
     alpn: &[&str],
@@ -125,7 +132,7 @@ async fn tls_offering(
         ..aws_lc_rs::default_provider()
     };
     let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -143,9 +150,20 @@ async fn key_exchange(
     trusted: &Pair,
     groups: &[&'static dyn SupportedKxGroup],
 ) -> NamedGroup {
-    let connection = tls_offering(groups, addr, &[trusted], &[]).await;
+    let connection = tls_offering(groups, DEFAULT_VERSIONS, addr, &[trusted], &[]).await;
     let agreed = connection.get_ref().1.negotiated_key_exchange_group();
     agreed.unwrap().name()
+}
+
+/// The TLS version the server agrees on with a client that offers `versions`.
+async fn tls_version(
+    addr: SocketAddr,
+    trusted: &Pair,
+    versions: &[&'static SupportedProtocolVersion],
+) -> ProtocolVersion {
+    let groups = aws_lc_rs::DEFAULT_KX_GROUPS;
+    let connection = tls_offering(groups, versions, addr, &[trusted], &[]).await;
+    connection.get_ref().1.protocol_version().unwrap()
 }
 
 /// The certificate a new handshake gets.
@@ -250,6 +268,21 @@ async fn the_key_exchange_is_post_quantum_for_a_client_that_prefers_it_and_class
     assert_eq!(
         key_exchange(addr, &pair, &[X25519]).await,
         NamedGroup::X25519
+    );
+}
+
+#[tokio::test]
+async fn a_client_limited_to_tls_1_2_is_served_and_the_others_get_tls_1_3() {
+    let pair = pair();
+    let files = Files::new("tls-versions", &pair, &pair);
+    let addr = https(&files, &[]).await;
+    assert_eq!(
+        tls_version(addr, &pair, &[&TLS12]).await,
+        ProtocolVersion::TLSv1_2
+    );
+    assert_eq!(
+        tls_version(addr, &pair, DEFAULT_VERSIONS).await,
+        ProtocolVersion::TLSv1_3
     );
 }
 
