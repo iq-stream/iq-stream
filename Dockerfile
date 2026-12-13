@@ -11,6 +11,9 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 RUN cargo auditable build --release --locked
+# The folder a server with ACME_DOMAIN keeps its certificate in. The image below has no shell to
+# make it with, so it takes this one.
+RUN mkdir /var/lib/iq-stream
 
 # Not pinned to a digest: Google rebuilds the image as Debian fixes its packages, so every build,
 # and so every patch release, carries those fixes.
@@ -22,7 +25,9 @@ COPY --from=build /src/target/release/iq-stream /usr/local/bin/iq-stream
 # The licenses ask every copy of the server, and of the crates it is built from, to carry them.
 COPY LICENSE THIRD-PARTY-NOTICES /usr/share/doc/iq-stream/
 # The image's nonroot user (uid 65532) runs the server: it only needs to read the binary, owned by
-# root, and the files you mount, such as a certificate.
+# root, and the files you mount, such as a certificate. It writes in one folder, where it keeps the
+# certificate it gets with ACME_DOMAIN: the folder is its own, and so is a new volume mounted there.
+COPY --from=build --chown=65532:65532 /var/lib/iq-stream /var/lib/iq-stream
 EXPOSE 8080
 # On SIGTERM the server drains for up to SHUTDOWN_GRACE_MS (30 s by default), longer than Docker's
 # 10 s stop timeout, so stop the container with `docker stop -t 35` or `stop_grace_period: 35s`.

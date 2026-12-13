@@ -12,7 +12,7 @@ You need Rust 1.94 or later.
 cargo build --release
 ```
 
-The server is the single binary `target/release/iq-stream`. Copy it anywhere; it needs no other files. Support for Redis and SQL databases is included by default; `cargo build --release --no-default-features` builds a smaller binary without them, for setups that only use the single app of the environment.
+The server is the single binary `target/release/iq-stream`. Copy it anywhere; it needs no other files. Support for Redis, SQL databases and certificates from Let's Encrypt is included by default; `cargo build --release --no-default-features` builds a smaller binary without them, for setups that only use the single app of the environment and, for HTTPS, certificate files.
 
 Each release is also published as a Docker image: see [Docker](#docker).
 
@@ -89,7 +89,47 @@ Each choice below is one or two environment variables, and they combine freely. 
 
 ### HTTPS in the server
 
-Browsers and backends connect to the server directly, so in production it answers HTTPS itself. Point a domain or subdomain of its own at it, and give the server a PEM certificate for that name, followed by its chain as Let's Encrypt's `fullchain.pem` is, and its key. The port then answers HTTPS only, with TLS 1.2 and 1.3:
+Browsers and backends connect to the server directly, so in production it answers HTTPS itself, on a domain or subdomain of its own. Name that domain, and the server gets its certificate from [Let's Encrypt](https://letsencrypt.org) and renews it by itself. The port then answers HTTPS only, with TLS 1.2 and 1.3:
+
+```bash
+ACME_DOMAIN=stream.example.com HTTP2=1 PORT=443 ./iq-stream
+```
+
+`HTTP2=1` lets a browser follow all its streams over one connection (see [HTTP/2](#http2)). Binding port 443 as a non-root user needs `setcap 'cap_net_bind_service=+ep' iq-stream`; with the image, [Docker](#docker) has the same as one command and as a Compose file. There is nothing else to install or to schedule, and port 80 stays closed. Three things must hold:
+
+- **The domain points at the server**, with an `A` record. If it has an `AAAA` record too, Let's Encrypt tries that address first, so it should reach the server as well: `HOST=::` listens on IPv6 and IPv4.
+- **Port 443 is open to the whole internet and reaches the server's port.** To check that the server holds the domain, Let's Encrypt connects to port 443, whatever `PORT` is, from addresses it does not publish.
+- **The server can open HTTPS connections to Let's Encrypt.**
+
+The log shows the request, then the certificate with the moment it expires:
+
+```json
+{"timestamp":"2026-12-11T22:39:18.504408Z","level":"INFO","message":"certificate_requested","domain":"stream.example.com","authority":"https://acme-v02.api.letsencrypt.org/directory"}
+{"timestamp":"2026-12-11T22:39:19.370902Z","level":"INFO","message":"certificate_reloaded"}
+{"timestamp":"2026-12-11T22:39:19.371066Z","level":"INFO","message":"certificate_issued","domain":"stream.example.com","not_after":"2027-03-11T22:39:18.000Z"}
+```
+
+Until its first certificate arrives, the server refuses HTTPS connections. Setting `ACME_DOMAIN` accepts Let's Encrypt's [Subscriber Agreement](https://letsencrypt.org/repository/).
+
+**What the server keeps.** The certificate and the server's account at Let's Encrypt are files in `ACME_DIR`, which is `/var/lib/iq-stream` unless you name another folder. The folder must belong to the user the server runs as, or the server stops at startup, and it must outlive restarts: a server that finds its certificate there serves it from the first second and asks Let's Encrypt for nothing, while one that starts with an empty folder requests a new certificate every time, and Let's Encrypt issues the same one at most 5 times a week. A certificate the server cannot write there is served all the same, and logged as `certificate_not_kept`: the next start requests another.
+
+**Renewal.** When a third of the certificate's life is left, which is 30 days of Let's Encrypt's 90, the server requests the next one. It needs no restart: new connections get the new certificate and open ones keep theirs.
+
+**Before it asks,** the server tries Let's Encrypt's check itself: it connects to port 443 of the domain, and requests the certificate once that connection reaches it. A setup that is not ready yet, with the port still closed or a load balancer that has not found the server, then costs none of the failed checks Let's Encrypt allows. While nothing answers, the server logs the warning `certificate_check_unanswered` once, with the reason (`error`), and tries again every second. After two minutes it asks Let's Encrypt all the same: some networks never let a server reach its own public address, behind a home router for example, and there the first certificate arrives two minutes after the start.
+
+**When a request fails,** the server keeps running, on the certificate it has if it has one, and logs `certificate_request_failed` with the reason (`error`), in Let's Encrypt's own words when it gave one, and the seconds until it tries again (`retry_in_s`): after 1 minute, then 10 minutes, then 100 minutes, then once a day. A restart tries again at once. The reason tells where to look:
+
+| The reason | What happened | What to do |
+| --- | --- | --- |
+| ends with `error:dns)` | Let's Encrypt found no address for the domain | Create the domain's `A` record, pointing at the server |
+| ends with `error:connection)` | Nothing answered on port 443 of the domain's address: `Timeout during connect (likely firewall problem)`, or `Connection refused` | Open port 443 to every address in the firewall or the security group, and send it to the server's `PORT` |
+| ends with `error:tls)` or `error:unauthorized)` | Something else answered on port 443: another web server, a proxy or a CDN in front that decrypts HTTPS itself, or another machine the domain also points at | Point the domain at the server alone, and have anything in front pass the connections on still encrypted |
+| ends with `error:rateLimited)` | Too many certificates or failed checks for the domain. The reason says when the next one is allowed | Wait until then; the server tries again by itself |
+| starts with `client error` | The server could not reach Let's Encrypt | Let the server open HTTPS connections to the internet, and resolve names |
+
+**A trial run.** Let's Encrypt allows a domain 5 failed checks an hour. To try a setup without spending them, name its staging environment, whose certificates browsers do not trust: `ACME_CA=https://acme-staging-v02.api.letsencrypt.org/directory`. Each authority has a folder of its own in `ACME_DIR`, so once `ACME_CA` is removed the server requests the real certificate at its next start, and never serves the trial one in its place.
+
+**Certificate files.** The server can take its certificate from files instead: for a certificate from another source, such as a company's own authority, for a name Let's Encrypt cannot check, such as one of a private network, and for several servers behind one name. Give it a PEM certificate for the name, followed by its chain as Let's Encrypt's `fullchain.pem` is, and its key, in place of `ACME_DOMAIN`:
 
 ```bash
 TLS_CERT_FILE=/etc/letsencrypt/live/stream.example.com/fullchain.pem \
@@ -97,13 +137,11 @@ TLS_KEY_FILE=/etc/letsencrypt/live/stream.example.com/privkey.pem \
 HTTP2=1 PORT=443 ./iq-stream
 ```
 
-`HTTP2=1` lets a browser follow all its streams over one connection (see [HTTP/2](#http2)). To get the certificate from Let's Encrypt, `certbot certonly --standalone -d stream.example.com` answers its challenge on port 80, which the server leaves free.
+To get those files from Let's Encrypt, `certbot certonly --standalone -d stream.example.com` answers its challenge on port 80, which the server leaves free. Your ACME client renews the files; the server needs no restart. It compares them with what it loaded every minute, and at once on `SIGHUP`, so a renewal hook can run `kill -HUP <pid>`. New connections get the new certificate and open ones keep theirs. A pair it cannot use, such as a new key next to the old certificate halfway through a renewal, is logged as `certificate_reload_failed` and the current certificate stays.
 
 With a client that prefers it, as current browsers do, the key exchange is post-quantum (`X25519MLKEM768`), which protects what is recorded off the wire today from a quantum computer later. Other clients get the classical exchange they ask for. There is nothing to set, and your certificate stays the one you have.
 
-Your ACME client renews the files; the server needs no restart. It compares them with what it loaded every minute, and at once on `SIGHUP`, so a renewal hook can run `kill -HUP <pid>`. New connections get the new certificate and open ones keep theirs. A pair it cannot use, such as a new key next to the old certificate halfway through a renewal, is logged as `certificate_reload_failed` and the current certificate stays. Binding port 443 as a non-root user needs `setcap 'cap_net_bind_service=+ep' iq-stream`.
-
-In your own account on a cloud provider, the server can also sit behind the provider's network load balancer, such as AWS's Network Load Balancer or Google Cloud's passthrough Network Load Balancer, with this one server as its target, since a stream's publish and its subscribers must reach the same server (see [Run several servers](#run-several-servers)). A TCP listener on port 443 forwards each connection to the server still encrypted, so the server keeps its certificate and everything above holds. Point the load balancer's health check at `/healthz`, over HTTPS.
+In your own account on a cloud provider, the server can also sit behind the provider's network load balancer, such as AWS's Network Load Balancer or Google Cloud's passthrough Network Load Balancer, with this one server as its target, since a stream's publish and its subscribers must reach the same server (see [Run several servers](#run-several-servers)). A TCP listener on port 443 forwards each connection to the server still encrypted, so the server keeps its certificate and everything above holds. Point the load balancer's health check at `/healthz`, over HTTPS. With `ACME_DOMAIN` that check fails until the first certificate arrives; both load balancers keep sending connections to their only target while it fails, so Let's Encrypt's check still reaches the server.
 
 Backends on the same private network as the server can publish without encryption: `PLAIN_PORT=8080` adds a second port that answers plain HTTP, as the server does without TLS. Keep that port closed to the internet, with a firewall or a security group.
 
@@ -282,11 +320,11 @@ scrape_configs:
 
 **Shutdown.** On `SIGTERM` or `SIGINT`, new streams get `503` while running ones get up to `SHUTDOWN_GRACE_MS` (30 s) to finish; those still open then end with `iq:fail` and the reason `server_shutdown`, and the process exits with code 0. Give your supervisor a stop timeout above the grace period.
 
-**Logs.** One JSON line per event on stdout: `listening` at startup, `stream_closed` for each stream with how it ended, warnings such as `app_lookup_failed`, `app_lookups_limited`, `app_limits_invalid`, `certificate_reload_failed` or `loop_lagging`, and `auth_failed` for a `/stats` or `/metrics` request without the right key, or a `/healthz` request with wrong credentials. `LOG_LEVEL=debug` adds stream creation, subscribers and publish answers. Tokens, secrets and stream contents are never logged.
+**Logs.** One JSON line per event on stdout: `listening` at startup, `stream_closed` for each stream with how it ended, `certificate_requested` and `certificate_issued` when the server gets its own certificate, warnings such as `app_lookup_failed`, `app_lookups_limited`, `app_limits_invalid`, `certificate_check_unanswered`, `certificate_request_failed`, `certificate_reload_failed` or `loop_lagging`, the error `certificate_not_kept`, and `auth_failed` for a `/stats` or `/metrics` request without the right key, or a `/healthz` request with wrong credentials. `LOG_LEVEL=debug` adds stream creation, subscribers and publish answers. Tokens, secrets and stream contents are never logged.
 
 **Capacity.** Each connection takes a file descriptor: the server raises its own limit to the system's hard limit, so raise that one for many connections (`LimitNOFILE` in systemd, `--ulimit nofile` in Docker). Stream contents take memory until each stream ends: unless `MAX_TOTAL_BYTES` says otherwise, the server uses up to half of its container's memory limit, or of the machine's, and refuses new streams with `503` from 90% of it rather than risk running out. It also refuses new streams while it falls behind, so the running ones keep their pace: once it takes more than `MAX_LOOP_LAG_MS` (200 ms by default) on average, over a second, to come back to each connection, which is about how long tokens then wait in it. A connection with no request in flight is closed 30 to 60 seconds after its last request ended, and an HTTP/1.1 connection that carried anything but publishes closes after its answer.
 
-A systemd unit, for example, running as a user `iq-stream` that can read the certificate files:
+A systemd unit, for example, running as a user `iq-stream`. `StateDirectory` gives that user `/var/lib/iq-stream`, where a server with `ACME_DOMAIN` keeps its certificate; with certificate files instead, the user must be able to read them:
 
 ```ini
 [Unit]
@@ -300,6 +338,7 @@ ExecReload=/bin/kill -HUP $MAINPID
 TimeoutStopSec=35
 LimitNOFILE=1048576
 User=iq-stream
+StateDirectory=iq-stream
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 Restart=on-failure
 
@@ -309,7 +348,7 @@ WantedBy=multi-user.target
 
 ## Run several servers
 
-A server keeps its streams in its own memory, so a stream's publish and its subscribers must reach the same server. iq-stream Enterprise runs several servers as one: see [iq-stream.dev](https://iq-stream.dev).
+A server keeps its streams in its own memory, so a stream's publish and its subscribers must reach the same server. iq-stream Enterprise runs several servers as one: see [iq-stream.dev](https://iq-stream.dev). Servers of this free edition behind one name take their certificate from [files](#https-in-the-server): Let's Encrypt's check for `ACME_DOMAIN` could reach a server that did not ask for it. Enterprise's servers share what `ACME_DOMAIN` keeps, so whichever gets the check answers it.
 
 ## Docker
 
@@ -337,6 +376,35 @@ docker run -d --name iq-stream --restart unless-stopped --env-file .env -p 8080:
 
 - **Stop with a grace period:** `docker stop -t 35 iq-stream` (in Compose, `stop_grace_period: 35s`). On `SIGTERM` the server drains for up to `SHUTDOWN_GRACE_MS` (30 s); Docker's default of 10 s would cut running streams.
 - **Environment file:** Docker reads `--env-file` itself and takes everything after `=` literally, quotes included, so write the values there without quotes.
+- **HTTPS with a certificate from Let's Encrypt:** with `ACME_DOMAIN`, [the server gets its certificate itself](#https-in-the-server) and keeps it in `/var/lib/iq-stream`. Mount a volume there, or every new container would request a new certificate, and Let's Encrypt issues the same one at most 5 times a week. Publish port 443 to the server's port:
+
+  ```bash
+  docker run -d --name iq-stream --restart unless-stopped --env-file .env \
+    -e ACME_DOMAIN=stream.example.com -e HTTP2=1 \
+    -v iq-stream-certificates:/var/lib/iq-stream -p 443:8080 ghcr.io/iq-stream/iq-stream:1
+  ```
+
+  A new named volume belongs to the server's user. A folder of the host mounted there instead must belong to uid 65532 (`chown 65532 <folder>`). The same in Compose, as a whole file, with `APP_SECRET` taken from the shell or from a `.env` file next to it:
+
+  ```yaml
+  services:
+    iq-stream:
+      image: ghcr.io/iq-stream/iq-stream:1
+      restart: unless-stopped
+      stop_grace_period: 35s
+      ports: ["443:8080"]
+      environment:
+        ACME_DOMAIN: stream.example.com
+        HTTP2: 1
+        APP_KEY: my-app
+        APP_SECRET: ${APP_SECRET}
+      volumes:
+        - certificates:/var/lib/iq-stream
+
+  volumes:
+    certificates:
+  ```
+
 - **Mounted files,** such as the certificate and key for [HTTPS in the server](#https-in-the-server), must be readable by uid 65532. Mount the directory that holds them, not the files: a file mounted on its own stays as it was when a renewal replaces it. For Let's Encrypt, whose `live/` links into `archive/`, mount `/etc/letsencrypt` whole (`-v /etc/letsencrypt:/etc/letsencrypt:ro`). `docker kill -s HUP iq-stream` makes the server read them again at once.
 - **Memory and CPUs:** give the container a memory limit (`--memory`): the server sizes the memory of its streams from it, and without one it assumes the whole machine (see **Capacity** in [Operate it](#operate-it)). It runs one worker thread per CPU of the container's limit (`--cpus`), or as many as `WORKERS` says (see [Worker threads](#worker-threads)).
 
@@ -384,7 +452,10 @@ oras cp -r --from-oci-layout iq-stream:latest registry.internal/iq-stream:latest
 | `HOST` | `0.0.0.0` | Address to listen on |
 | `PORT` | `8080` | Port to listen on |
 | `WORKERS` | CPU count | Worker threads |
-| `TLS_CERT_FILE`, `TLS_KEY_FILE` | none | Certificate chain and key: with both, HTTPS only |
+| `ACME_DOMAIN` | none | The server gets the certificate of this domain from Let's Encrypt and renews it: with it, HTTPS only |
+| `ACME_DIR` | `/var/lib/iq-stream` | Folder where the server keeps the certificate of `ACME_DOMAIN` and its account at the authority |
+| `ACME_CA` | Let's Encrypt | URL of the ACME directory of another authority, such as Let's Encrypt's staging |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | none | Certificate chain and key, in place of `ACME_DOMAIN`: with both, HTTPS only |
 | `PLAIN_PORT` | none | With HTTPS in the server, a second port that answers plain HTTP, for backends on a private network |
 | `HTTP2` | `0` | `1` adds HTTP/2 |
 | `FLUSH_INTERVAL_MS` | `0` | How long a browser's chunks may wait for more, to leave together |

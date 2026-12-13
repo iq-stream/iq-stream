@@ -1,6 +1,9 @@
-//! The hook that decides how each stream request is served, for a program that runs the server.
+//! The hooks of a program that runs the server: how each stream request is served, and where the
+//! certificates of `ACME_DOMAIN` are kept.
 
 use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hyper::header::{HeaderMap, HeaderValue};
@@ -29,6 +32,42 @@ pub trait Handler: Send + Sync + 'static {
 
     /// A stream ended as `ending`, and its frames were dropped. It must not block.
     fn released(&self, _app_key: &str, _id: &str, _ending: Ending) {}
+
+    /// Where the certificates of `ACME_DOMAIN` are kept, when not in the server's own folder.
+    fn certificate_store(&self) -> Option<Arc<dyn CertificateStore>> {
+        None
+    }
+}
+
+/// Where the server keeps what `ACME_DOMAIN` gives it. The server's own is the folder of
+/// `ACME_DIR`. Servers behind one name share one, so that each can answer the authority's check
+/// of a name another asked for.
+#[async_trait]
+pub trait CertificateStore: Send + Sync {
+    /// The key of the account at the authority: the one kept or, when none is, `new`, which is
+    /// kept from now on.
+    async fn account_key(&self, new: &[u8]) -> Result<Vec<u8>, String>;
+
+    /// The certificate kept for `names`, after its key, in PEM.
+    async fn certificate(&self, names: &[String]) -> Result<Option<Vec<u8>>, String>;
+
+    /// Keeps `pem` as the certificate of `names`.
+    async fn keep_certificate(&self, names: &[String], pem: &[u8]) -> Result<(), String>;
+
+    /// Starts the authority's check of `name`: until it ends, `check` gives `digest`. `false`
+    /// while another check of that name runs. A check nobody ends is forgotten after `lasting`.
+    async fn start_check(
+        &self,
+        name: &str,
+        digest: &[u8],
+        lasting: Duration,
+    ) -> Result<bool, String>;
+
+    /// The digest of the check of `name` that runs.
+    async fn check(&self, name: &str) -> Result<Option<Vec<u8>>, String>;
+
+    /// Ends the check of `name`.
+    async fn end_check(&self, name: &str) -> Result<(), String>;
 }
 
 /// A publish (`POST`) or a subscription (`GET`) whose token the server verified, before it is

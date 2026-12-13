@@ -2,13 +2,15 @@
 //! worker thread is free. HTTP/1.1 publishes are read by the server itself (see `http1`), every
 //! other request by hyper.
 
+#[cfg(feature = "acme")]
+mod acme;
 mod handler;
 mod http1;
 mod routes;
 mod stats;
 mod tls;
 
-pub use handler::{Handler, Handover, Outcome, StreamRequest};
+pub use handler::{CertificateStore, Handler, Handover, Outcome, StreamRequest};
 
 use std::convert::Infallible;
 use std::io;
@@ -30,10 +32,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
-use tokio_rustls::TlsAcceptor;
 
 use crate::auth::Apps;
 use crate::config::Config;
+#[cfg(feature = "acme")]
+use crate::config::Tls;
 use crate::stream::Registry;
 
 /// Connections the kernel queues before they are accepted. Subscribers reconnect together after a
@@ -76,6 +79,8 @@ pub struct Server {
     pub addr: SocketAddr,
     state: Arc<State>,
     builder: auto::Builder<TokioExecutor>,
+    /// With `ACME_DOMAIN`, the certificate an authority issues.
+    issued: Option<Arc<tls::Certificate>>,
 }
 
 impl Server {
@@ -93,7 +98,8 @@ impl Server {
         let apps = Apps::connect(&config.apps).await?;
         let (tls, certificate) = config
             .tls
-            .map(|(cert, key)| tls::acceptor(cert, key, config.http2))
+            .as_ref()
+            .map(|tls| tls::acceptor(tls, config.http2))
             .transpose()?
             .unzip();
         let listener = listen(&config.host, config.port).await?;
@@ -139,6 +145,19 @@ impl Server {
             certificate,
             handler,
         });
+        #[cfg(feature = "acme")]
+        let (tls, issued) = match (config.tls, tls, &state.certificate) {
+            (Some(Tls::Acme(acme)), Some(tls), Some(certificate)) => {
+                let store = acme::certificate_store(&acme, state.handler.as_deref())?;
+                acme::serve_kept(&acme, &*store, certificate).await?;
+                let renewed = acme::keep_renewed(acme, store.clone(), certificate.clone());
+                tokio::spawn(renewed);
+                (Some(tls.answering(store)), Some(certificate.clone()))
+            }
+            (_, tls, _) => (tls, None),
+        };
+        #[cfg(not(feature = "acme"))]
+        let issued = None;
         if let Some(plain_listener) = plain_listener {
             tokio::spawn(accept(plain_listener, None, builder.clone(), state.clone()));
         }
@@ -147,7 +166,16 @@ impl Server {
             addr,
             state,
             builder,
+            issued,
         })
+    }
+
+    /// Waits until the server holds a certificate that has not expired. Not at all when its
+    /// certificate comes from files, or when it has no TLS.
+    pub async fn certified(&self) {
+        if let Some(certificate) = &self.issued {
+            certificate.unexpired().await;
+        }
     }
 
     /// Also serves the connections `listener` accepts, in plain HTTP, with `handler` in place of
@@ -196,7 +224,7 @@ fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 
 async fn accept(
     listener: TcpListener,
-    tls: Option<TlsAcceptor>,
+    tls: Option<tls::Acceptor>,
     builder: auto::Builder<TokioExecutor>,
     state: Arc<State>,
 ) {
@@ -219,7 +247,12 @@ async fn accept(
             };
             match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
                 Ok(Ok(stream)) => {
-                    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    let protocol = stream.get_ref().1.alpn_protocol();
+                    // An authority's check of the domain is over with its handshake (RFC 8737).
+                    if protocol == Some(tls::ACME_TLS) {
+                        return;
+                    }
+                    let h2 = protocol == Some(b"h2");
                     serve(stream, h2, builder, state).await;
                 }
                 Ok(Err(error)) => tracing::debug!(message = "tls_handshake_failed", %error),

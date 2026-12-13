@@ -14,8 +14,8 @@ pub struct Config {
     pub port: u16,
     /// Worker threads of the runtime: every one serves every stream.
     pub workers: usize,
-    /// `TLS_CERT_FILE` and `TLS_KEY_FILE`: with both, the server answers HTTPS itself.
-    pub tls: Option<(PathBuf, PathBuf)>,
+    /// With a certificate, from files or from an authority, the server answers HTTPS itself.
+    pub tls: Option<Tls>,
     /// `PLAIN_PORT`: with TLS, a second port that answers plain HTTP, for backends that reach the
     /// server over a private network and need not encrypt their publishes.
     pub plain_port: Option<u16>,
@@ -32,6 +32,30 @@ pub struct Config {
     pub registry: RegistryConfig,
     pub apps: AppsConfig,
 }
+
+/// How the server gets the certificate it answers HTTPS with.
+#[derive(Clone, Debug)]
+pub enum Tls {
+    /// `TLS_CERT_FILE` and `TLS_KEY_FILE`: files that something else keeps renewed.
+    Files { cert: PathBuf, key: PathBuf },
+    /// `ACME_DOMAIN`: the server gets it from a certificate authority, and renews it.
+    Acme(Acme),
+}
+
+#[derive(Clone, Debug)]
+pub struct Acme {
+    /// The names the certificate is for: `ACME_DOMAIN`, and those the program that runs the
+    /// server adds.
+    pub domains: Vec<String>,
+    /// `ACME_DIR`, then the authority's host: where the account at that authority and its
+    /// certificate are kept.
+    pub folder: PathBuf,
+    /// `ACME_CA`: the URL of the authority's ACME directory.
+    pub ca: String,
+}
+
+/// The authority certificates come from unless `ACME_CA` names another: Let's Encrypt.
+const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
 impl Config {
     pub fn from_env(env: &HashMap<String, String>) -> Result<Self, String> {
@@ -56,21 +80,12 @@ impl Config {
             stream_idle_timeout: env.millis("STREAM_IDLE_TIMEOUT_MS", 120_000)?,
             publish_read_timeout: env.millis("PUBLISH_READ_TIMEOUT_MS", 60_000)?,
         };
-        let tls = match (env.get("TLS_CERT_FILE"), env.get("TLS_KEY_FILE")) {
-            (Some(cert), Some(key)) => Some((cert.into(), key.into())),
-            (None, None) => None,
-            _ => {
-                return Err(
-                    "TLS_CERT_FILE and TLS_KEY_FILE go together: set both for TLS, or neither"
-                        .into(),
-                );
-            }
-        };
+        let tls = tls(&env)?;
         let port = env.number("PORT", 8080)?;
         let plain_port = env.optional_number("PLAIN_PORT")?;
         if plain_port.is_some() && tls.is_none() {
             return Err(
-                "PLAIN_PORT needs TLS_CERT_FILE and TLS_KEY_FILE: without them, PORT is plain already"
+                "PLAIN_PORT needs HTTPS on PORT, from ACME_DOMAIN or from TLS_CERT_FILE and TLS_KEY_FILE: without it, PORT is plain already"
                     .into(),
             );
         }
@@ -116,6 +131,59 @@ impl Config {
             apps: apps_config(&env)?,
         })
     }
+}
+
+fn tls(env: &Env) -> Result<Option<Tls>, String> {
+    let files = match (env.get("TLS_CERT_FILE"), env.get("TLS_KEY_FILE")) {
+        (Some(cert), Some(key)) => Some(Tls::Files {
+            cert: cert.into(),
+            key: key.into(),
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "TLS_CERT_FILE and TLS_KEY_FILE go together: set both for TLS, or neither".into(),
+            );
+        }
+    };
+    match (files, env.get("ACME_DOMAIN")) {
+        (files, None) => Ok(files),
+        (None, Some(domain)) => Ok(Some(Tls::Acme(acme(env, domain)?))),
+        (Some(_), Some(_)) => Err(
+            "ACME_DOMAIN and TLS_CERT_FILE are two ways to get a certificate: set one or the other"
+                .into(),
+        ),
+    }
+}
+
+fn acme(env: &Env, domain: &str) -> Result<Acme, String> {
+    let domain = domain.to_ascii_lowercase();
+    if !is_domain_name(&domain) {
+        return Err("ACME_DOMAIN must be a domain name, like stream.example.com".into());
+    }
+    let ca = env.get("ACME_CA").unwrap_or(LETS_ENCRYPT);
+    let authority = ca
+        .parse::<hyper::Uri>()
+        .ok()
+        .filter(|url| url.scheme_str() == Some("https"))
+        .and_then(|url| url.host().map(str::to_owned))
+        .filter(|host| is_domain_name(host))
+        .ok_or("ACME_CA must be the https:// URL of an ACME directory")?;
+    let dir = env.get("ACME_DIR").unwrap_or("/var/lib/iq-stream");
+    Ok(Acme {
+        domains: vec![domain],
+        folder: PathBuf::from(dir).join(authority),
+        ca: ca.to_owned(),
+    })
+}
+
+/// Letters, digits and hyphens, in parts separated by dots: the domain and the authority's host
+/// name a file and a folder, so nothing in them may lead elsewhere.
+fn is_domain_name(name: &str) -> bool {
+    let part = |part: &str| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    name.split('.').all(part)
 }
 
 fn apps_config(env: &Env) -> Result<AppsConfig, String> {
@@ -251,6 +319,8 @@ fn memory_limit() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn config(settings: &[(&str, &str)]) -> Result<Config, String> {
@@ -348,6 +418,11 @@ mod tests {
         };
         assert_eq!(config(&tls).unwrap().plain_port, None);
         assert_eq!(plain_port("8080"), Ok(Some(8080)));
+        let acme = [
+            ("ACME_DOMAIN", "stream.example.com"),
+            ("PLAIN_PORT", "8080"),
+        ];
+        assert_eq!(config(&acme).unwrap().plain_port, Some(8080));
         assert_eq!(
             plain_port("65536"),
             Err("PLAIN_PORT must be at most 65535".to_owned())
@@ -355,10 +430,110 @@ mod tests {
         assert_eq!(
             config(&[("PLAIN_PORT", "8080")]).map(|config| config.plain_port),
             Err(
-                "PLAIN_PORT needs TLS_CERT_FILE and TLS_KEY_FILE: without them, PORT is plain already"
+                "PLAIN_PORT needs HTTPS on PORT, from ACME_DOMAIN or from TLS_CERT_FILE and TLS_KEY_FILE: without it, PORT is plain already"
                     .to_owned()
             )
         );
+    }
+
+    /// The names, the folder and the authority of a server that gets its own certificate.
+    fn acme(settings: &[(&str, &str)]) -> Result<(Vec<String>, PathBuf, String), String> {
+        match config(settings)?.tls {
+            Some(Tls::Acme(acme)) => Ok((acme.domains, acme.folder, acme.ca)),
+            other => panic!("no certificate from an authority: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_domain_alone_gets_its_certificate_from_lets_encrypt_into_the_default_folder() {
+        assert_eq!(
+            acme(&[("ACME_DOMAIN", "Stream.Example.com")]),
+            Ok((
+                vec!["stream.example.com".to_owned()],
+                PathBuf::from("/var/lib/iq-stream/acme-v02.api.letsencrypt.org"),
+                "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn every_authority_has_a_folder_of_its_own_under_acme_dir() {
+        let folder = |ca: &str| {
+            let domain = ("ACME_DOMAIN", "stream.example.com");
+            acme(&[domain, ("ACME_DIR", "/srv/certificates"), ("ACME_CA", ca)])
+                .map(|(_, folder, authority)| (folder, authority))
+        };
+        let staging = "https://acme-staging-v02.api.letsencrypt.org/directory";
+        let folder_of_staging = "/srv/certificates/acme-staging-v02.api.letsencrypt.org";
+        assert_eq!(
+            folder(staging),
+            Ok((folder_of_staging.into(), staging.to_owned()))
+        );
+        let local = "https://localhost:14000/dir";
+        assert_eq!(
+            folder(local),
+            Ok(("/srv/certificates/localhost".into(), local.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_domain_that_is_no_plain_name_is_refused() {
+        let message = "ACME_DOMAIN must be a domain name, like stream.example.com";
+        for domain in [
+            "*.example.com",
+            "stream.example.com/",
+            "stream..example.com",
+            ".example.com",
+            "https://stream.example.com",
+            "stream.example.com:443",
+            "stream example.com",
+            "strëam.example.com",
+        ] {
+            let refused = acme(&[("ACME_DOMAIN", domain)]);
+            assert_eq!(refused, Err(message.to_owned()), "{domain}");
+        }
+    }
+
+    #[test]
+    fn an_authority_that_is_no_https_url_with_a_host_name_is_refused() {
+        let message = "ACME_CA must be the https:// URL of an ACME directory";
+        for ca in [
+            "http://acme.example.com/directory",
+            "acme.example.com/directory",
+            "https://",
+            "https:///directory",
+            "https://[::1]:14000/dir",
+            "https://../directory",
+        ] {
+            let refused = acme(&[("ACME_DOMAIN", "stream.example.com"), ("ACME_CA", ca)]);
+            assert_eq!(refused, Err(message.to_owned()), "{ca}");
+        }
+    }
+
+    #[test]
+    fn a_certificate_comes_from_an_authority_or_from_files_never_both() {
+        let both = [
+            ("ACME_DOMAIN", "stream.example.com"),
+            ("TLS_CERT_FILE", "/etc/iq/cert.pem"),
+            ("TLS_KEY_FILE", "/etc/iq/key.pem"),
+        ];
+        assert_eq!(
+            config(&both).map(|config| config.tls.is_some()),
+            Err(
+                "ACME_DOMAIN and TLS_CERT_FILE are two ways to get a certificate: set one or the other"
+                    .to_owned()
+            )
+        );
+        assert!(matches!(
+            config(&both[1..]).unwrap().tls,
+            Some(Tls::Files { cert, key }) if cert == Path::new("/etc/iq/cert.pem") && key == Path::new("/etc/iq/key.pem")
+        ));
+    }
+
+    #[test]
+    fn the_folder_and_the_authority_mean_nothing_without_a_domain() {
+        let settings = [("ACME_DIR", "/srv/certificates"), ("ACME_CA", "no url")];
+        assert!(config(&settings).unwrap().tls.is_none());
     }
 
     #[test]

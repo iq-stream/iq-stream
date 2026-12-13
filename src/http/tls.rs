@@ -1,14 +1,18 @@
 //! HTTPS: the certificate and key of `TLS_CERT_FILE` and `TLS_KEY_FILE`, reloaded when the files
 //! change, so a renewal needs no restart. New handshakes take the new certificate; open
-//! connections keep theirs.
+//! connections keep theirs. With `ACME_DOMAIN` the certificate is the one `acme` kept or got, and
+//! there is none until an authority issues the first.
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
+use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -16,56 +20,114 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey;
+use tokio_rustls::server::TlsStream;
 
+#[cfg(feature = "acme")]
+use super::handler::CertificateStore;
 use crate::clock;
+use crate::config::Tls;
 
 /// How often the files are compared with what was loaded. `SIGHUP` checks at once.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// The protocol an authority asks for on the connection that checks whether the server holds its
+/// domain (RFC 8737).
+pub(super) const ACME_TLS: &[u8] = b"acme-tls/1";
 
 /// The contents of the certificate and key files.
 type Files = (Vec<u8>, Vec<u8>);
 
 pub(super) struct Certificate {
-    cert_file: PathBuf,
-    key_file: PathBuf,
+    cert_file: PemFile,
+    key_file: PemFile,
     provider: Arc<CryptoProvider>,
-    /// The certificate handshakes get, and the files it was last loaded or tried from.
-    current: RwLock<(Arc<CertifiedKey>, Files)>,
+    /// The certificate handshakes get, none until an authority issues the first, and the files
+    /// it was last loaded or tried from.
+    current: RwLock<(Option<Arc<CertifiedKey>>, Files)>,
+    /// Woken when a certificate an authority issued starts being served.
+    served: Notify,
 }
 
-fn read(cert_file: &Path, key_file: &Path) -> Result<Files, String> {
-    let cert = std::fs::read(cert_file).map_err(|e| format!("TLS_CERT_FILE: {e}"))?;
-    let key = std::fs::read(key_file).map_err(|e| format!("TLS_KEY_FILE: {e}"))?;
-    Ok((cert, key))
+/// A file, and the name its problems are reported under: the variable that sets it, or its path.
+struct PemFile {
+    name: String,
+    path: PathBuf,
 }
 
-/// The certificate chain and key of the files, once checked against each other.
-fn parse((cert, key): &Files, provider: &CryptoProvider) -> Result<CertifiedKey, String> {
-    let certs = CertificateDer::pem_slice_iter(cert)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("TLS_CERT_FILE: {e}"))?;
-    if certs.is_empty() {
-        return Err("TLS_CERT_FILE: no certificate in the file".into());
+impl PemFile {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.path).map_err(|e| self.problem(e))
     }
-    let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("TLS_KEY_FILE: {e}"))?;
-    CertifiedKey::from_der(certs, key, provider).map_err(|e| format!("TLS_KEY_FILE: {e}"))
+
+    fn problem(&self, error: impl fmt::Display) -> String {
+        format!("{}: {error}", self.name)
+    }
 }
 
 impl Certificate {
+    /// The certificate of `TLS_CERT_FILE` and `TLS_KEY_FILE`, which must be usable. With
+    /// `ACME_DOMAIN`, none yet, and no file: `acme` hands over the one it kept, then each it gets.
+    fn load(tls: &Tls, provider: Arc<CryptoProvider>) -> Result<Self, String> {
+        let file = |name: &str, path: &Path| PemFile {
+            name: name.to_owned(),
+            path: path.to_owned(),
+        };
+        let (cert_file, key_file) = match tls {
+            Tls::Files { cert, key } => (file("TLS_CERT_FILE", cert), file("TLS_KEY_FILE", key)),
+            #[cfg(feature = "acme")]
+            Tls::Acme(_) => {
+                let kept = || file("the certificate of ACME_DOMAIN", Path::new(""));
+                (kept(), kept())
+            }
+            #[cfg(not(feature = "acme"))]
+            Tls::Acme(_) => {
+                return Err("ACME_DOMAIN needs ACME, which this build does not include".into());
+            }
+        };
+        let certificate = Certificate {
+            cert_file,
+            key_file,
+            provider,
+            current: RwLock::default(),
+            served: Notify::new(),
+        };
+        if let Tls::Files { .. } = tls {
+            let files = certificate.read()?;
+            let key = certificate.parse(&files)?;
+            *certificate.current.write() = (Some(Arc::new(key)), files);
+        }
+        Ok(certificate)
+    }
+
+    fn read(&self) -> Result<Files, String> {
+        Ok((self.cert_file.read()?, self.key_file.read()?))
+    }
+
+    /// The certificate chain and key of the files, once checked against each other.
+    fn parse(&self, (cert, key): &Files) -> Result<CertifiedKey, String> {
+        let certs = CertificateDer::pem_slice_iter(cert)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| self.cert_file.problem(e))?;
+        if certs.is_empty() {
+            return Err(self.cert_file.problem("no certificate in the file"));
+        }
+        let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| self.key_file.problem(e))?;
+        CertifiedKey::from_der(certs, key, &self.provider).map_err(|e| self.key_file.problem(e))
+    }
+
     /// Takes the files again when they changed. A pair it cannot use leaves the current
     /// certificate in place, and is logged once.
-    fn reload(&self) {
-        let files = read(&self.cert_file, &self.key_file);
+    pub(super) fn reload(&self) {
+        let files = self.read();
         let contents = files.clone().unwrap_or_default();
         if contents == self.current.read().1 {
             return;
         }
-        let loaded = files.and_then(|files| parse(&files, &self.provider));
+        let loaded = files.and_then(|files| self.parse(&files));
         let mut current = self.current.write();
         current.1 = contents;
         match loaded {
             Ok(key) => {
-                current.0 = Arc::new(key);
+                current.0 = Some(Arc::new(key));
                 tracing::info!(message = "certificate_reloaded");
             }
             Err(error) => tracing::warn!(message = "certificate_reload_failed", %error),
@@ -75,7 +137,29 @@ impl Certificate {
     /// The first and last second the certificate new handshakes get is valid, since the Unix
     /// epoch. After a reload that failed, still the old one's.
     pub(super) fn validity(&self) -> Option<(u64, u64)> {
-        validity(self.current.read().0.cert.first()?)
+        validity(self.current.read().0.as_ref()?.cert.first()?)
+    }
+
+    /// Gives new handshakes `pem`, a certificate after its key, from now on.
+    #[cfg(feature = "acme")]
+    pub(super) fn serve(&self, pem: &[u8]) -> Result<(), String> {
+        let key = self.parse(&(pem.to_vec(), pem.to_vec()))?;
+        self.current.write().0 = Some(Arc::new(key));
+        self.served.notify_waiters();
+        tracing::info!(message = "certificate_reloaded");
+        Ok(())
+    }
+
+    /// Waits until the certificate new handshakes get has not expired.
+    pub(super) async fn unexpired(&self) {
+        loop {
+            let served = self.served.notified();
+            let expiry = self.validity().map(|(_, not_after)| not_after * 1000);
+            if expiry.is_some_and(|expiry| clock::unix_ms() < expiry) {
+                return;
+            }
+            served.await;
+        }
     }
 }
 
@@ -143,8 +227,8 @@ fn time(der: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 impl ResolvesServerCert for Certificate {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.current.read().0.clone())
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.current.read().0.clone()
     }
 }
 
@@ -154,21 +238,53 @@ impl fmt::Debug for Certificate {
     }
 }
 
+/// Greets the connections of the HTTPS port.
+#[derive(Clone)]
+pub(super) struct Acceptor {
+    acceptor: TlsAcceptor,
+    /// With `ACME_DOMAIN`: where the checks an authority makes of the server's names find what
+    /// they must be shown.
+    #[cfg(feature = "acme")]
+    checks: Option<Arc<dyn CertificateStore>>,
+}
+
+impl Acceptor {
+    /// Answers an authority's checks with what `checks` holds for them.
+    #[cfg(feature = "acme")]
+    pub(super) fn answering(mut self, checks: Arc<dyn CertificateStore>) -> Self {
+        self.checks = Some(checks);
+        self
+    }
+
+    /// The TLS handshake with `tcp`. A server that answers an authority's checks reads the first
+    /// message before it chooses a certificate: a check gets the one made for it, which the
+    /// server may have to ask its store for.
+    pub(super) async fn accept(&self, tcp: TcpStream) -> io::Result<TlsStream<TcpStream>> {
+        #[cfg(feature = "acme")]
+        if let Some(checks) = &self.checks {
+            let start = tokio_rustls::LazyConfigAcceptor::new(Default::default(), tcp).await?;
+            let config = match checked_name(&start.client_hello()) {
+                Some(name) => super::acme::check_answer(&**checks, &name).await?,
+                None => self.acceptor.config().clone(),
+            };
+            return start.into_stream(config).await;
+        }
+        self.acceptor.accept(tcp).await
+    }
+}
+
+/// The name an authority checks with this handshake: only a check offers this protocol and no
+/// other (RFC 8737).
+#[cfg(feature = "acme")]
+fn checked_name(hello: &ClientHello<'_>) -> Option<String> {
+    let check = hello.alpn().is_some_and(|offered| offered.eq([ACME_TLS]));
+    check.then(|| hello.server_name().unwrap_or_default().to_owned())
+}
+
 /// Loads the certificate, and starts watching its files.
-pub(super) fn acceptor(
-    cert_file: PathBuf,
-    key_file: PathBuf,
-    http2: bool,
-) -> Result<(TlsAcceptor, Arc<Certificate>), String> {
+pub(super) fn acceptor(tls: &Tls, http2: bool) -> Result<(Acceptor, Arc<Certificate>), String> {
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let files = read(&cert_file, &key_file)?;
-    let current = RwLock::new((Arc::new(parse(&files, &provider)?), files));
-    let certificate = Arc::new(Certificate {
-        cert_file,
-        key_file,
-        provider: provider.clone(),
-        current,
-    });
+    let certificate = Arc::new(Certificate::load(tls, provider.clone())?);
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
@@ -180,19 +296,26 @@ pub(super) fn acceptor(
     };
     // Session tickets let a browser that reconnects skip the full handshake, and cost no memory.
     config.ticketer = aws_lc_rs::Ticketer::new().map_err(|e| e.to_string())?;
-    let reloading = certificate.clone();
-    tokio::spawn(async move {
-        let mut hangup = signal(SignalKind::hangup()).expect("a SIGHUP handler");
-        let mut every = tokio::time::interval(CHECK_EVERY);
-        loop {
-            tokio::select! {
-                _ = every.tick() => {}
-                _ = hangup.recv() => {}
+    if let Tls::Files { .. } = tls {
+        let reloading = certificate.clone();
+        tokio::spawn(async move {
+            let mut hangup = signal(SignalKind::hangup()).expect("a SIGHUP handler");
+            let mut every = tokio::time::interval(CHECK_EVERY);
+            loop {
+                tokio::select! {
+                    _ = every.tick() => {}
+                    _ = hangup.recv() => {}
+                }
+                reloading.reload();
             }
-            reloading.reload();
-        }
-    });
-    Ok((TlsAcceptor::from(Arc::new(config)), certificate))
+        });
+    }
+    let acceptor = Acceptor {
+        acceptor: TlsAcceptor::from(Arc::new(config)),
+        #[cfg(feature = "acme")]
+        checks: None,
+    };
+    Ok((acceptor, certificate))
 }
 
 #[cfg(test)]
@@ -220,5 +343,32 @@ mod tests {
         assert_eq!(iso8601(not_after * 1000), "2051-12-31T07:14:08.000Z");
         assert_eq!(validity(b"not a certificate"), None);
         assert_eq!(validity(&cert.der()[..200]), None);
+    }
+
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn the_wait_for_a_certificate_ends_with_one_that_has_not_expired() {
+        let acme = crate::config::Acme {
+            domains: vec!["localhost".into()],
+            folder: PathBuf::new(),
+            ca: String::new(),
+        };
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let certificate = Arc::new(Certificate::load(&Tls::Acme(acme), provider).unwrap());
+        let waiting = certificate.clone();
+        let mut wait = tokio::spawn(async move { waiting.unexpired().await });
+        let valid_until = |year: i32| {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            format!("{}{}", key.serialize_pem(), cert.pem())
+        };
+        certificate.serve(valid_until(2020).as_bytes()).unwrap();
+        let expired = tokio::time::timeout(Duration::from_millis(50), &mut wait).await;
+        assert!(expired.is_err(), "an expired certificate ended the wait");
+        certificate.serve(valid_until(4096).as_bytes()).unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(1), wait).await;
+        served.expect("the wait goes on").unwrap();
     }
 }

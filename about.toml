@@ -28,3 +28,12 @@ license = "ISC AND (Apache-2.0 OR ISC)"
 path = "LICENSE"
 license = "ISC"
 checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+# rcgen keeps its two licenses in one LICENSE file too.
+[rcgen.clarify]
+license = "MIT OR Apache-2.0"
+
+[[rcgen.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "debe6fed7ac143217c7f533759c54b14f18cd01d5fe195c51d83c2ae2d136cb4"

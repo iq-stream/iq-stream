@@ -2,8 +2,11 @@
 //! HTTP/1.1 requests whose exact bytes the tests control.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+pub mod pebble;
+
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -19,14 +22,17 @@ pub const SECRET: &str = "test-app-secret-0123456789abcdef0123";
 pub const STATS_KEY: &str = "operator-stats-key-0123456789abcdef0123";
 
 /// A port nothing listens on, for a server to take. Ports must be positive, so the system picks
-/// one first and lets it go.
+/// one first and lets it go. It may pick the same one again before the server took it, so the
+/// tests of one run are never given a port twice.
 pub fn free_port() -> String {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-        .to_string()
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if GIVEN.lock().unwrap().insert(port) {
+            return port.to_string();
+        }
+    }
 }
 
 pub async fn start(settings: &[(&str, &str)]) -> Server {
