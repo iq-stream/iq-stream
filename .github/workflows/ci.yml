@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [1.x]
     # A version tag (1.2.3, or v1.2.3) runs every check below, then builds each platform's image
     # (build-amd64, build-arm64), joins them in one image (publish), signs it (sign) and tags it (tag).
     tags: ['[0-9]+.[0-9]+.[0-9]+*', 'v[0-9]+.[0-9]+.[0-9]+*']
