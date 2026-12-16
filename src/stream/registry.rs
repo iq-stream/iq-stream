@@ -238,11 +238,13 @@ impl App {
     }
 
     fn counters(&self, largest_stream_bytes: u64) -> Counters {
+        let bytes = self.bytes.load(Relaxed);
         Counters {
             streams: self.streams.load(Relaxed),
             subscribers: self.subscribers.load(Relaxed),
-            bytes: self.bytes.load(Relaxed),
-            largest_stream_bytes,
+            bytes,
+            // A stream released since the read found it has given its bytes back.
+            largest_stream_bytes: largest_stream_bytes.min(bytes),
         }
     }
 }
@@ -814,8 +816,9 @@ impl Registry {
         let before = entry.notes.len();
         table.notes.insert(stream.key.clone(), ending);
         entry.notes.push_back((stream.key.clone(), Instant::now()));
-        if entry.notes.len() as u64
-            > cap(stream.limits.max_streams).saturating_mul(NOTES_PER_STREAM)
+        // The streams the app may run now, which its limits may have lowered since this one began.
+        let kept = cap(stream.app.limits().max_streams).saturating_mul(NOTES_PER_STREAM);
+        while entry.notes.len() as u64 > kept
             && let Some((key, _)) = entry.notes.pop_front()
         {
             table.notes.remove(&key);

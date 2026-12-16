@@ -23,6 +23,7 @@ The rule that follows: **a subscriber can pass every event outside the `iq:` nam
 
 - An `event` name matches `^[A-Za-z0-9_.-]{1,64}$`, and is passed to subscribers as the SSE `event` field. It cannot contain `:`, so it can never collide with an `iq:` name.
 - A close line has a `close` member and no `data` member. A line with both, or with neither and not empty, is refused with `400 invalid_frame`.
+- A member set to `null` counts as absent, as serializers write a field that has no value: `{"close":"end","data":null}` is a close line.
 - Close lines carry no data, so the memory limits never refuse them.
 - After a close line, the rest of the body is read and discarded, and the request answers once the body ends.
 - A publisher that wants its protocol's own final event delivered (`RUN_FINISHED`, `[DONE]`, Neuron's `stream.completed`) sends it as a data line, then the close line.

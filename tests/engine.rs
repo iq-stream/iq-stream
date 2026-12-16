@@ -572,6 +572,32 @@ async fn an_app_closing_many_streams_forgets_its_own_oldest_notes_never_another_
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_app_whose_limit_on_streams_was_lowered_keeps_ten_notes_per_stream_it_may_run_now() {
+    let registry = Registry::new(config());
+    let mut three = OwnLimits::default();
+    three.set("max_streams", "3").unwrap();
+    let mut one = OwnLimits::default();
+    one.set("max_streams", "1").unwrap();
+    let note = |id: &str| {
+        let subscription = registry.subscribe(APP, &one, id, Some("1"), &Arc::default());
+        rest(&mut events(subscription))
+    };
+    for n in 0..30 {
+        let mut publisher = registry
+            .publish(APP, &three, &format!("s{n}"), None)
+            .unwrap();
+        assert_eq!(publisher.push(&[&data(&["a"])[..], END].concat()), None);
+    }
+    let mut last = registry.publish(APP, &three, "s30", None).unwrap();
+    assert_eq!(last.push(&data(&["a"])), None);
+    // A request with the limits the app has now lowers them while s30 runs.
+    assert_eq!(note("s0"), [RETRY, &end(1)].concat());
+    assert_eq!(last.push(END), None);
+    assert_eq!(note("s20"), [RETRY, &gone(UNKNOWN)].concat());
+    assert_eq!(note("s21"), [RETRY, &end(1)].concat());
+}
+
+#[tokio::test(start_paused = true)]
 async fn once_the_servers_notes_are_full_the_app_holding_the_most_forgets_its_oldest() {
     let mut config = config();
     // Twenty notes for the server, and twenty for each app.
@@ -789,6 +815,19 @@ async fn a_line_whose_meaning_depends_on_which_duplicate_member_wins_is_refused(
     ] {
         assert_eq!(relayed(line), Err((400, invalid.clone())), "{line}");
     }
+}
+
+// Serializers write `null` for a field without a value, as PHP's json_encode does.
+#[tokio::test(start_paused = true)]
+async fn a_member_set_to_null_counts_as_absent() {
+    let closed = r#"{"close":"end","data":null}"#;
+    assert_eq!(relayed(closed), Ok([RETRY, &end(0)].concat()));
+    let frame_line = r#"{"event":null,"data":"x","close":null}"#;
+    assert_eq!(relayed(frame_line), Ok([RETRY, &frame(1, "x")].concat()));
+    let invalid = json!({
+        "stream": "s", "lastEventId": 0, "closed": false, "error": "invalid_frame", "line": 1
+    });
+    assert_eq!(relayed(r#"{"data":null}"#), Err((400, invalid)));
 }
 
 #[tokio::test(start_paused = true)]

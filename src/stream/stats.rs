@@ -5,7 +5,8 @@
 use std::collections::VecDeque;
 use std::ops::AddAssign;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -183,11 +184,11 @@ impl Tally {
 
     pub(super) fn closed(&self, reason: Option<Reason>) {
         let at = reason.map_or(0, |reason| reason as usize + 1);
-        self.closed[at].fetch_add(1, Relaxed);
+        self.closed[at].fetch_add(1, Release);
     }
 
     pub(super) fn left(&self, exit: Exit) {
-        self.left[exit as usize].fetch_add(1, Relaxed);
+        self.left[exit as usize].fetch_add(1, Release);
     }
 
     pub(super) fn refused(&self, refusal: Refusal) {
@@ -221,8 +222,10 @@ impl Tally {
         }
     }
 
-    /// Its totals, but for the traffic of its running streams.
+    /// Its totals, but for the traffic of its running streams. The streams and subscribers that
+    /// ended are read before those that began, so that no more ever ended than began.
     pub(super) fn totals(&self) -> Totals {
+        let (closed, left) = (load(&self.closed), load(&self.left));
         Totals {
             streams: self.opened.load(Relaxed),
             publishes: self.publishes.load(Relaxed),
@@ -233,8 +236,8 @@ impl Tally {
                 frames_out: self.frames_out.load(Relaxed),
                 bytes_out: self.bytes_out.load(Relaxed),
             },
-            closed: load(&self.closed),
-            left: load(&self.left),
+            closed,
+            left,
             refused: load(&self.refused),
         }
     }
@@ -257,8 +260,10 @@ impl Tally {
     }
 }
 
+/// The counts. Each end, counted with `Release`, brings along to the reads that follow the
+/// beginning counted before it.
 fn load<const N: usize>(counts: &[AtomicU64; N]) -> [u64; N] {
-    counts.each_ref().map(|count| count.load(Relaxed))
+    counts.each_ref().map(|count| count.load(Acquire))
 }
 
 /// The minute in progress, and the closed ones kept, oldest first.

@@ -663,8 +663,9 @@ async fn the_same_over_tcp_with_the_server() {
     within_a_minute(over_tcp()).await;
 }
 
-/// A read counts every stream once, running or released, however close to its release: the
-/// frames read never go down, and in the end every one is there.
+/// A read counts every stream and subscriber once, running or released, however close to its
+/// release: the frames read never go down, no more streams or subscribers ended than began, no
+/// stream holds more bytes than all of them together, and in the end every frame is there.
 async fn reads_during_releases() {
     const PUBLISHERS: u64 = 4;
     const EACH: u64 = 3000;
@@ -680,9 +681,17 @@ async fn reads_during_releases() {
             tokio::spawn(async move {
                 let mut last = 0;
                 while !done.load(Relaxed) {
-                    let now = frames(&registry);
-                    assert!(now >= last, "{now} frames read after {last}");
-                    last = now;
+                    let stats = registry.stats(None).json();
+                    let Some(app) = stats["apps"].get(0) else {
+                        continue;
+                    };
+                    let (totals, now) = (&app["totals"], &app["now"]);
+                    let frames = totals["frames"].as_u64().unwrap();
+                    assert!(frames >= last, "{frames} frames read after {last}");
+                    last = frames;
+                    assert!(sum(&totals["closed"]) <= totals["streams"].as_u64().unwrap());
+                    assert!(sum(&totals["left"]) <= totals["subscribers"].as_u64().unwrap());
+                    assert!(now["largestStreamBytes"].as_u64() <= now["bytes"].as_u64());
                     tokio::task::yield_now().await;
                 }
             })
@@ -696,6 +705,7 @@ async fn reads_during_releases() {
                     let id = format!("release-{p}-{n}");
                     let own = OwnLimits::default();
                     let mut session = registry.publish(APP, &own, &id, None).unwrap();
+                    drop(registry.subscribe(APP, &own, &id, None, &Arc::default()));
                     let lines = b"{\"data\":\"a\"}\n{\"data\":\"b\"}\n{\"close\":\"end\"}\n";
                     assert!(session.push(lines).is_none());
                     tokio::task::yield_now().await;
