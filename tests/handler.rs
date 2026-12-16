@@ -21,7 +21,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use iq_stream::Server;
 use iq_stream::auth::Scope;
 use iq_stream::http::{Handler, Handover, Outcome, StreamRequest};
-use iq_stream::stream::{Answer, Ending, Lookup, NewStream, OwnLimits, Registry};
+use iq_stream::stream::{Answer, Ending, Lookup, NewStream, OwnLimits, Reason, Registry};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -429,6 +429,24 @@ async fn a_handover_takes_the_connection_with_what_was_read_past_the_head() {
 }
 
 #[tokio::test]
+async fn a_subscription_handed_over_after_a_publish_on_its_connection_gets_what_follows_its_head() {
+    let handler = Deciding::new(|request| match *request.method {
+        Method::GET => Outcome::Handover(Box::new(Echo {
+            len: AFTER_HEAD.len(),
+        })),
+        _ => Outcome::Serve,
+    });
+    let addr = start_with(handler, &[]).await.addr;
+    let keep_alive = publish_frames(ID, "", BODY).replace("Connection: close\r\n", "");
+    let requests = format!("{keep_alive}{}{AFTER_HEAD}", subscribe(ID, None));
+    let answers = send(addr, requests).await;
+    let (published, handed_over) = answers.split_at(answers.rfind("HTTP/1.1").unwrap());
+    assert_eq!(status(published), "200", "{answers}");
+    let expected = ("HTTP/1.1 200 OK".into(), AFTER_HEAD.into());
+    assert_eq!(status_and_body(handed_over), expected);
+}
+
+#[tokio::test]
 async fn a_request_that_cannot_be_handed_over_gets_a_counted_503() {
     let handler = Deciding::new(|request| match request.id {
         ID => Outcome::Handover(Box::new(Unreachable)),
@@ -458,7 +476,10 @@ async fn a_request_that_cannot_be_handed_over_gets_a_counted_503() {
     let mut published = String::new();
     publisher.read_to_string(&mut published).await.unwrap();
     assert_eq!((status(&published), json(&published)), unavailable);
-    // An HTTP/2 request is read by hyper, never by the server itself.
+    // HTTP/1.0 and HTTP/2 requests are read by hyper, never by the server itself.
+    let http10 = publish_frames(OTHER, "", BODY).replace("HTTP/1.1", "HTTP/1.0");
+    let published = send(addr, http10).await;
+    assert_eq!((status(&published), json(&published)), unavailable);
     let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
     let (mut h2, connection) = http2::handshake(TokioExecutor::new(), io).await.unwrap();
     tokio::spawn(connection);
@@ -470,7 +491,26 @@ async fn a_request_that_cannot_be_handed_over_gets_a_counted_503() {
     assert_eq!(response.status(), 503);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body, Bytes::from_static(b"{\"error\":\"unavailable\"}"));
-    assert_eq!(app_stats(addr).await["totals"]["refused"]["unavailable"], 3);
+    assert_eq!(app_stats(addr).await["totals"]["refused"]["unavailable"], 4);
+}
+
+#[tokio::test]
+async fn a_new_stream_runs_under_the_stream_limits_its_handler_raises_or_lowers() {
+    let handler = Deciding::new(|request| {
+        request.limits.max_frame_bytes = Some(match request.id {
+            ID => 200,
+            _ => 50,
+        });
+        Outcome::Serve
+    });
+    let addr = start_with(handler, &[("MAX_FRAME_BYTES", "100")])
+        .await
+        .addr;
+    let frame = |len| format!("{{\"data\":\"{}\"}}\n", "x".repeat(len));
+    let raised = send(addr, publish_frames(ID, "", &frame(150))).await;
+    assert_eq!(status(&raised), "200", "{raised}");
+    let lowered = send(addr, publish_frames(OTHER, "", &frame(75))).await;
+    assert_eq!(json(&lowered)["error"], "frame_too_large");
 }
 
 #[tokio::test]
@@ -532,6 +572,63 @@ async fn a_stream_released_is_told_to_the_handler_once() {
     };
     let released = handler.released.lock().unwrap().clone();
     assert_eq!(released, [(format!("demo-app/{ID}"), ending)]);
+}
+
+#[tokio::test]
+async fn a_stream_that_fails_is_told_to_the_handler_once_with_its_ending() {
+    const PENDING: &str = "handler-stream-pending";
+    const IDLE: &str = "handler-stream-idle";
+    const LASTING: &str = "handler-stream-lasting";
+    const LARGE: &str = "handler-stream-large";
+    const FAILED: &str = "handler-stream-failed";
+    const RUNNING: &str = "handler-stream-running";
+    let handler = Deciding::new(|request| {
+        let limits = &mut request.limits;
+        match request.id {
+            PENDING => limits.pending_timeout_ms = Some(1),
+            IDLE => limits.stream_idle_timeout_ms = Some(1),
+            LASTING => limits.max_stream_duration_ms = Some(300),
+            LARGE => limits.max_stream_bytes = Some(1),
+            _ => {}
+        }
+        Outcome::Serve
+    });
+    let server = start_with(handler.clone(), &[("SHUTDOWN_GRACE_MS", "1")]).await;
+    let mut waiting = open(server.addr, &subscribe(PENDING, None)).await;
+    read_until(&mut waiting, "retry: ").await;
+    let frame = "{\"data\":\"a\"}\n";
+    for (id, body) in [
+        (IDLE, frame),
+        (LASTING, frame),
+        (LARGE, frame),
+        (FAILED, "{\"data\":\"a\"}\n{\"close\":\"fail\"}\n"),
+        (RUNNING, frame),
+    ] {
+        send(server.addr, publish_frames(id, "", body)).await;
+    }
+    // The sweep, once a second, closes the streams whose time is up.
+    sleep(Duration::from_millis(2500)).await;
+    server.shutdown().await;
+    let mut released = handler.released.lock().unwrap().clone();
+    released.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let failed = |id: &str, reason, last_id| {
+        let ending = Ending {
+            reason: Some(reason),
+            last_id,
+        };
+        (format!("demo-app/{id}"), ending)
+    };
+    assert_eq!(
+        released,
+        [
+            failed(FAILED, Reason::Publisher, 1),
+            failed(IDLE, Reason::PublisherIdle, 1),
+            failed(LARGE, Reason::TooLarge, 0),
+            failed(LASTING, Reason::MaxDuration, 1),
+            failed(PENDING, Reason::PublisherTimeout, 0),
+            failed(RUNNING, Reason::ServerShutdown, 1),
+        ]
+    );
 }
 
 #[test]

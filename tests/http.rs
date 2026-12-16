@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::future::ready;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::*;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use iq_stream::auth::Scope;
@@ -542,6 +543,31 @@ async fn a_publish_in_a_form_only_hyper_reads_is_answered_all_the_same() {
     let answer = send(addr, request.replace("HTTP/1.1", "HTTP/1.0")).await;
     assert_eq!(status(&answer), "200");
     assert_eq!(json(&answer)["lastEventId"], 1);
+}
+
+#[tokio::test]
+async fn an_http2_publish_whose_body_ends_with_trailers_publishes_its_frames() {
+    let addr = server(&[("HTTP2", "1")]).await;
+    let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
+    let (mut sender, connection) = http2::handshake(TokioExecutor::new(), io).await.unwrap();
+    tokio::spawn(connection);
+    let mut trailers = hyper::HeaderMap::new();
+    trailers.insert("x-trailer", "1".parse().unwrap());
+    let body =
+        Full::new(Bytes::from("{\"data\":\"a\"}\n")).with_trailers(ready(Some(Ok(trailers))));
+    let token = mint(Scope::Publish, ID);
+    let request = hyper::Request::post(format!("http://iq/{ID}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/x-ndjson")
+        .body(body)
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    let answer = response.into_body().collect().await.unwrap().to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(
+        answer,
+        json!({"stream": ID, "lastEventId": 1, "closed": false})
+    );
 }
 
 #[tokio::test]

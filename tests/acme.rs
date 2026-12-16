@@ -171,6 +171,20 @@ async fn a_stored_certificate_serves_from_the_start_but_not_as_the_answer_to_a_c
     );
 }
 
+#[tokio::test]
+async fn a_stored_certificate_that_cannot_be_used_is_requested_again_at_once() {
+    let folder = Folder::new("unusable");
+    let certificate = rcgen::generate_simple_self_signed([DOMAIN.to_owned()]).unwrap();
+    let another_key = rcgen::KeyPair::generate().unwrap();
+    let mismatched = format!("{}{}", another_key.serialize_pem(), certificate.cert.pem());
+    std::fs::create_dir_all(folder.0.join("acme/localhost")).unwrap();
+    for pem in [mismatched.as_str(), "not a certificate"] {
+        std::fs::write(folder.path(&format!("acme/localhost/{DOMAIN}.pem")), pem).unwrap();
+        let mut server = Server::start(&folder, &free_port(), &NO_SETTINGS).await;
+        server.logged("certificate_requested").await;
+    }
+}
+
 #[test]
 fn a_folder_the_server_cannot_write_in_stops_startup_and_the_message_names_the_fix() {
     let folder = Folder::new("unwritable");
