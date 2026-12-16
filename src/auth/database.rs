@@ -6,8 +6,9 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::any::{AnyPoolOptions, AnyRow};
-use sqlx::{AnyPool, Column, Executor, Row, SqlSafeStr};
+use sqlx::any::{Any, AnyPoolOptions, AnyRow};
+use sqlx::postgres::{PgConnection, PgTypeInfo};
+use sqlx::{AnyPool, Column, Connection, Database, Executor, Row, SqlSafeStr, SqlStr, Statement};
 
 use super::apps::{AppRecord, AppRepository, LookupError, own_limits};
 use crate::stream::OwnLimits;
@@ -37,33 +38,42 @@ impl DatabaseApps {
         apps.find("")
             .await
             .map_err(|e| format!("APPS_DATABASE_QUERY: {e}"))?;
-        if let Some(error) = apps.unreadable_column(mysql).await {
+        if let Some(error) = apps.unreadable_column(url, mysql).await {
             return Err(format!("APPS_DATABASE_QUERY: database: {error}"));
         }
         Ok(apps)
     }
 
     /// Why no row of the query can be read, when one of its columns has a type the driver does
-    /// not read. No app has a blank key, so a run reads no row; preparing the query after it, on
-    /// the same connection, has the driver go through its columns as it does for every row. That
-    /// gives the statement the run kept, whose key is text as in every lookup: prepared anew,
-    /// PostgreSQL types the key after what it is compared to, and the driver, refusing a key
-    /// compared with a `char(n)` column, would stop before the columns.
-    async fn unreadable_column(&self, mysql: bool) -> Option<sqlx::Error> {
-        let query = || sqlx::AssertSqlSafe(self.query.as_str());
-        let mut connection = self.pool.acquire().await.ok()?;
-        sqlx::query(query())
-            .bind("")
-            .execute(&mut *connection)
-            .await
-            .ok()?;
-        match connection.prepare(query().into_sql_str()).await {
-            Err(error @ sqlx::Error::ColumnDecode { .. }) => Some(error),
-            // From PostgreSQL's driver this is about the key parameter's type, which no row needs.
-            Err(error @ sqlx::Error::AnyDriverError(_)) if mysql => Some(error),
+    /// not read. No app has a blank key, so the query's first run read no row: preparing it has
+    /// the driver go through its columns as it does for every row.
+    async fn unreadable_column(&self, url: &str, mysql: bool) -> Option<sqlx::Error> {
+        let query = sqlx::AssertSqlSafe(self.query.as_str()).into_sql_str();
+        if !mysql {
+            return unreadable_postgres_column(url, query).await;
+        }
+        match self.pool.prepare(query).await {
+            Err(error @ (sqlx::Error::ColumnDecode { .. } | sqlx::Error::AnyDriverError(_))) => {
+                Some(error)
+            }
             _ => None,
         }
     }
+}
+
+/// PostgreSQL's side of [`DatabaseApps::unreadable_column`], on a connection of its own: the
+/// pool's driver would let PostgreSQL type the key after what it is compared to, and stop at a key
+/// compared with a `char(n)` column before reaching the columns. Every lookup gives the key as
+/// text, and so does this.
+async fn unreadable_postgres_column(url: &str, query: SqlStr) -> Option<sqlx::Error> {
+    type AnyColumn = <Any as Database>::Column;
+    let mut connection = PgConnection::connect(url).await.ok()?;
+    let text = [PgTypeInfo::with_name("text")];
+    let statement = connection.prepare_with(query, &text).await.ok()?;
+    statement
+        .columns()
+        .iter()
+        .find_map(|column| AnyColumn::try_from(column).err())
 }
 
 #[async_trait]

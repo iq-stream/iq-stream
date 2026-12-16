@@ -236,7 +236,8 @@ impl Cached {
     }
 
     /// The cached answer while it is fresh, or stale for a known app; a stale one starts a
-    /// refresh, at most once a second per app however many requests use it.
+    /// refresh, and another at most once a second per app while it stays stale, however many
+    /// requests use it.
     fn cached(self: &Arc<Self>, app_key: &str) -> Option<Option<AppRecord>> {
         let mut entries = self.entries.lock();
         let entry = entries.map.get_mut(app_key)?;

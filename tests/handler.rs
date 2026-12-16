@@ -436,10 +436,13 @@ async fn a_handover_takes_the_connection_with_what_was_read_past_the_head() {
         ("HTTP/1.1 200 OK".into(), BODY.into())
     );
     let target = format!("/{ID}?token={}", mint(Scope::Subscribe, ID));
-    let subscription = format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n{AFTER_HEAD}");
-    let subscribed = send(addr, subscription).await;
     let expected = ("HTTP/1.1 200 OK".into(), AFTER_HEAD.into());
-    assert_eq!(status_and_body(&subscribed), expected);
+    // Some clients announce an empty body on every request, which is no body.
+    for empty_body in ["", "Content-Length: 0\r\n"] {
+        let head = format!("GET {target} HTTP/1.1\r\nHost: x\r\n{empty_body}\r\n");
+        let subscribed = send(addr, format!("{head}{AFTER_HEAD}")).await;
+        assert_eq!(status_and_body(&subscribed), expected, "{empty_body}");
+    }
 }
 
 #[tokio::test]

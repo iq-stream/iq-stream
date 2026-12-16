@@ -456,15 +456,18 @@ impl Folder {
         };
         let cannot_write =
             |error: io::Error| refused(format!("cannot write in {}: {error}", path.display()));
-        std::fs::create_dir_all(path).map_err(cannot_write)?;
-        let owner = std::fs::metadata(path).map_err(cannot_write)?.uid();
-        // Checked before anything is written there: its owner could plant a link that leads a
-        // write elsewhere.
-        if owner != user {
-            return Err(refused(format!(
-                "{} belongs to uid {owner}",
-                path.display()
-            )));
+        // `ACME_DIR`, then the authority's folder in it, each checked before anything is written
+        // there: its owner could plant a link that leads a write elsewhere.
+        let acme_dir = path.parent().unwrap_or(path);
+        for folder in [acme_dir, path] {
+            std::fs::create_dir_all(folder).map_err(cannot_write)?;
+            let owner = std::fs::metadata(folder).map_err(cannot_write)?.uid();
+            if owner != user {
+                return Err(refused(format!(
+                    "{} belongs to uid {owner}",
+                    folder.display()
+                )));
+            }
         }
         let probe = path.join("writable");
         std::fs::write(&probe, "")
@@ -594,7 +597,8 @@ mod tests {
 
     #[test]
     fn a_stored_file_is_private_and_replaced_whole() {
-        let folder = std::env::temp_dir().join(format!("iq-acme-store-{}", std::process::id()));
+        let acme_dir = std::env::temp_dir().join(format!("iq-acme-store-{}", std::process::id()));
+        let folder = acme_dir.join("ca.example");
         Folder::open(&folder).unwrap();
         let file = folder.join("stream.example.com.pem");
         for contents in ["the first certificate", "the next"] {
@@ -608,14 +612,14 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, ["stream.example.com.pem"]);
-        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::remove_dir_all(&acme_dir).unwrap();
     }
 
-    /// A folder of the test's own, which the caller removes.
+    /// A folder of the test's own, in an `ACME_DIR` of its own, which the caller removes.
     fn folder(test: &str) -> (PathBuf, Folder) {
-        let path = std::env::temp_dir().join(format!("iq-acme-{test}-{}", std::process::id()));
-        let folder = Folder::open(&path).unwrap();
-        (path, folder)
+        let acme_dir = std::env::temp_dir().join(format!("iq-acme-{test}-{}", std::process::id()));
+        let folder = Folder::open(&acme_dir.join("ca.example")).unwrap();
+        (acme_dir, folder)
     }
 
     #[tokio::test]
@@ -635,7 +639,8 @@ mod tests {
             Ok(Some(b"of both".to_vec()))
         );
         assert_eq!(folder.certificate(&names[..1]).await, Ok(None));
-        assert!(path.join("one.example.com,two.example.com.pem").exists());
+        let of_both = folder.path.join("one.example.com,two.example.com.pem");
+        assert!(of_both.exists());
         std::fs::remove_dir_all(&path).unwrap();
     }
 

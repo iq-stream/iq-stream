@@ -13,8 +13,8 @@
 //! the connection, so that no later publish on it reaches hyper's reading.
 //!
 //! With a handler, the server also reads the heads of HTTP/1.1 subscriptions, so that they can be
-//! handed over from here; not one that announces a body, which hyper reads, or refuses, before a
-//! stream is opened for it.
+//! handed over from here; not one that announces a body, which hyper serves, refusing it when the
+//! body's framing is malformed. `Content-Length: 0` announces none.
 
 use std::io::{self, Write};
 use std::pin::Pin;
@@ -369,7 +369,7 @@ fn subscribe_head(request: &httparse::Request, len: usize) -> Option<Subscribe> 
     let mut headers = HeaderMap::with_capacity(request.headers.len());
     for header in request.headers.iter() {
         let name = HeaderName::from_bytes(header.name.as_bytes()).ok()?;
-        if name == CONTENT_LENGTH || name == TRANSFER_ENCODING {
+        if name == TRANSFER_ENCODING || name == CONTENT_LENGTH && header.value != b"0" {
             return None;
         }
         headers.append(name, HeaderValue::from_bytes(header.value).ok()?);

@@ -285,23 +285,27 @@ async fn database_key_in_a_char_column_starts_and_is_found() {
 }
 
 // Returned as char(n) beside such a key, a column no row of which the driver reads stops startup,
-// rather than failing every lookup.
+// rather than failing every lookup, whether the driver keeps its prepared statements or not.
 #[tokio::test]
 async fn database_char_column_beside_a_key_compared_with_one_stops_startup() {
     let Some(url) = database().await else { return };
     let table = apps_table("iq_test_char_column_apps", "db-char-column", "NULL");
     let retyped = "ALTER TABLE iq_test_char_column_apps ALTER COLUMN name TYPE char(16)";
     sql(url, format!("{table}; {retyped}")).await;
-    let settings = [
-        ("APPS_REPOSITORY", "database"),
-        ("APPS_DATABASE_URL", url),
-        (
-            "APPS_DATABASE_QUERY",
-            "SELECT secret, name AS app_key FROM iq_test_char_column_apps WHERE name = $1",
-        ),
-    ];
-    let error = startup_error(&settings).await;
-    assert!(error.contains("APPS_DATABASE_QUERY"), "{error}");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let uncached = format!("{url}{separator}statement-cache-capacity=0");
+    for url in [url, &uncached] {
+        let settings = [
+            ("APPS_REPOSITORY", "database"),
+            ("APPS_DATABASE_URL", url),
+            (
+                "APPS_DATABASE_QUERY",
+                "SELECT secret, name AS app_key FROM iq_test_char_column_apps WHERE name = $1",
+            ),
+        ];
+        let error = startup_error(&settings).await;
+        assert!(error.contains("APPS_DATABASE_QUERY"), "{url}: {error}");
+    }
 }
 
 // A database may match keys more loosely than the server tells apps apart, as MySQL's default
