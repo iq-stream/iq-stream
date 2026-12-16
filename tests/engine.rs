@@ -1,5 +1,5 @@
-//! The stream engine driven directly, without HTTP: what each subscriber is owed, how each publish
-//! is answered, the limits, the timeouts, the drain and the batching (see
+//! The stream engine driven directly, without HTTP: what each subscriber is owed, which lines a
+//! publish takes and how it is answered, the limits, the timeouts, the drain and the batching (see
 //! docs/transport-protocol.md and docs/delivery-guarantees.md). Time is paused throughout.
 
 use std::pin::Pin;
@@ -395,6 +395,39 @@ async fn after_the_close_a_reconnect_gets_gone_even_while_the_frames_are_kept_fo
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_closed_stream_answers_every_resume_point_alike_while_its_frames_are_held_and_after() {
+    let registry = Registry::new(config());
+    let mut publisher = publish(&registry, "s", None).unwrap();
+    publisher.push(&data(&["a", "b", "c"]));
+    let behind = events(subscribe(&registry, "s", None));
+    publisher.push(END);
+    let answers = || {
+        let subscribers =
+            [None, Some("2"), Some("3"), Some("4")].map(|resume| received(&registry, "s", resume));
+        let publishers = [None, Some(3), Some(4)].map(|from| publish(&registry, "s", from).err());
+        (subscribers, publishers)
+    };
+    let ended_gone = [RETRY, &gone(r#"{"outcome":"end","lastEventId":3}"#)].concat();
+    let closed = Some((409, json!({"error": "stream_closed", "outcome": "end"})));
+    let expected = (
+        [
+            ended_gone.clone(),
+            ended_gone,
+            [RETRY, &end(3)].concat(),
+            [RETRY, &gone(UNKNOWN)].concat(),
+        ],
+        [
+            closed.clone(),
+            closed,
+            Some((409, json!({"error": "stream_unknown"}))),
+        ],
+    );
+    assert_eq!(answers(), expected, "while its frames are held");
+    drop(behind);
+    assert_eq!(answers(), expected, "once it is a note");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_subscriber_still_behind_after_the_retention_is_let_go_and_the_stream_becomes_a_note() {
     let mut config = config();
     config.retention = Duration::from_secs(10);
@@ -448,6 +481,33 @@ async fn a_subscriber_owed_frames_that_takes_none_is_let_go_and_its_connection_c
     assert_eq!(next(&mut newcomer), frame(2, "b"));
     // A subscriber that has every frame owes nothing, however long the stream stays quiet.
     assert!(poll(&mut quiet).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_send_timeout_counts_from_when_events_start_waiting_not_from_the_last_read() {
+    let mut config = config();
+    config.send_timeout = Duration::from_secs(5);
+    let registry = started(config).await;
+    let cut = Arc::new(Notify::new());
+    let mut publisher = publish(&registry, "s", None).unwrap();
+    publisher.push(&data(&["a"]));
+    let mut body = events(registry.subscribe(APP, &OwnLimits::default(), "s", None, &cut));
+    assert_eq!(next(&mut body), [RETRY, &frame(1, "a")].concat());
+    wait(100).await;
+    publisher.push(&data(&["b"]));
+    for _ in 0..3 {
+        wait(1).await;
+    }
+    assert!(
+        timeout(Duration::ZERO, cut.notified()).await.is_err(),
+        "cut 3 s after a frame came, having read nothing for 103 s"
+    );
+    assert_eq!(next(&mut body), frame(2, "b"));
+    publisher.push(&data(&["c"]));
+    for _ in 0..7 {
+        wait(1).await;
+    }
+    assert!(timeout(Duration::ZERO, cut.notified()).await.is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -673,6 +733,90 @@ async fn an_invalid_line_gets_400_with_its_number() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_invalid_line_is_numbered_across_reads_counting_keepalives() {
+    let registry = Registry::new(config());
+    let numbered = |id: &str, body: &[u8]| {
+        let mut publisher = publish(&registry, id, None).unwrap();
+        let answer = body.chunks(1).find_map(|byte| publisher.push(byte));
+        error(answer.unwrap_or_else(|| publisher.finish()))
+    };
+    let body = b"\n{\"data\":\"a\"}\r\n\n\r\n{\"data\":\"b\"}\n\n{\"data\":2}\n{\"data\":\"c\"}\n";
+    let expected = json!({
+        "stream": "s", "lastEventId": 2, "closed": false, "error": "invalid_frame", "line": 7
+    });
+    assert_eq!(numbered("s", body), (400, expected));
+    let (status, unterminated) = numbered("t", b"{\"data\":\"a\"}\n\n{\"data\":");
+    assert_eq!((status, &unterminated["line"]), (400, &json!(3)));
+}
+
+/// What a subscriber receives of a stream whose publisher sent only `line`, or the answer
+/// refusing it.
+fn relayed(line: &str) -> Result<String, (u16, Value)> {
+    let registry = Registry::new(config());
+    let mut publisher = publish(&registry, "s", None).unwrap();
+    if let Some(answer) = publisher.push(format!("{line}\n").as_bytes()) {
+        return Err(error(answer));
+    }
+    Ok(next(&mut events(subscribe(&registry, "s", None))))
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escaped_emoji_arrives_whole_and_half_of_one_as_u_fffd() {
+    for (escaped, text) in [
+        (r"\ud83d\ude00", "\u{1F600}"),
+        (r"a\ud83d", "a\u{FFFD}"),
+        (r"\ude00b", "\u{FFFD}b"),
+        (r"\ud83d\ud83d\ude00", "\u{FFFD}\u{1F600}"),
+        (r"\ud83d\u0041", "\u{FFFD}A"),
+        (r"\\ud83d", r"\ud83d"),
+    ] {
+        let line = format!(r#"{{"data":"{escaped}"}}"#);
+        let received = [RETRY, &frame(1, text)].concat();
+        assert_eq!(relayed(&line), Ok(received), "{escaped}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_line_whose_meaning_depends_on_which_duplicate_member_wins_is_refused() {
+    let invalid = json!({
+        "stream": "s", "lastEventId": 0, "closed": false, "error": "invalid_frame", "line": 1
+    });
+    for line in [
+        r#"{"data":"a","data":"b"}"#,
+        r#"{"event":"a","event":"b","data":"x"}"#,
+        r#"{"event":"a","data":"x","event":"iq:end"}"#,
+        r#"{"close":"end","close":"fail"}"#,
+    ] {
+        assert_eq!(relayed(line), Err((400, invalid.clone())), "{line}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_event_name_is_one_to_sixty_four_of_letters_digits_and_dot_dash_underscore() {
+    let (longest, too_long) = ("a".repeat(64), "a".repeat(65));
+    let line = |name: &str| format!(r#"{{"event":"{name}","data":"x"}}"#);
+    for name in [longest.as_str(), "end", "fail", "gone", "Token_1.delta-x"] {
+        let received = format!("{RETRY}id: 1\nevent: {name}\ndata: x\n\n");
+        assert_eq!(relayed(&line(name)), Ok(received), "{name}");
+    }
+    let invalid = json!({
+        "stream": "s", "lastEventId": 0, "closed": false, "error": "invalid_frame", "line": 1
+    });
+    for name in [
+        too_long.as_str(),
+        ":",
+        "iq:end",
+        "a b",
+        r"a\nb",
+        r"a\rb",
+        "caf\u{e9}",
+        r"\u0069q:end",
+    ] {
+        assert_eq!(relayed(&line(name)), Err((400, invalid.clone())), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_second_publisher_gets_409_publisher_active() {
     let registry = Registry::new(config());
     let _first = publish(&registry, "s", None).unwrap();
@@ -813,6 +957,28 @@ async fn a_read_timeout_gets_408_and_the_stream_stays_open() {
     assert_eq!(ok(next_request.finish())["lastEventId"], 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_empty_post_after_a_broken_one_tells_how_many_frames_the_stream_holds_and_adds_none() {
+    let registry = Registry::new(config());
+    let mut body = events(subscribe(&registry, "s", None));
+    let mut broken = publish(&registry, "s", None).unwrap();
+    broken.push(b"{\"data\":\"a\"}\n{\"data\":\"b\"}\n{\"data\":\"c");
+    drop(broken);
+    // Without Last-Event-ID when no earlier request was answered, else with the last answer's.
+    for continues_from in [None, Some(2)] {
+        let empty = publish(&registry, "s", continues_from).unwrap();
+        assert_eq!(
+            ok(empty.finish()),
+            json!({"stream": "s", "lastEventId": 2, "closed": false})
+        );
+    }
+    assert_eq!(
+        next(&mut body),
+        [RETRY, &frame(1, "a"), &frame(2, "b")].concat()
+    );
+    assert_eq!(poll(&mut body), Poll::Pending);
+}
+
 // Timeouts.
 
 #[tokio::test(start_paused = true)]
@@ -871,6 +1037,25 @@ async fn a_stream_past_its_max_duration_fails_and_its_publisher_is_told() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn max_duration_counts_from_the_streams_creation_across_every_post() {
+    let mut config = config();
+    config.defaults.max_stream_duration = Duration::from_secs(10);
+    let registry = started(config).await;
+    let mut body = events(subscribe(&registry, "s", None));
+    for (continues_from, token) in [(None, "a"), (Some(1), "b"), (Some(2), "c")] {
+        let mut publisher = publish(&registry, "s", continues_from).unwrap();
+        publisher.push(&data(&[token]));
+        ok(publisher.finish());
+        wait(4).await;
+    }
+    let all = [frame(1, "a"), frame(2, "b"), frame(3, "c")].concat();
+    assert_eq!(
+        rest(&mut body),
+        [RETRY, &all, &fail("max_duration", 3)].concat()
+    );
+}
+
 // Memory and admission.
 
 #[tokio::test(start_paused = true)]
@@ -926,6 +1111,60 @@ async fn new_streams_get_503_from_90_percent_of_max_total_bytes() {
         Some(unavailable.clone())
     );
     assert_eq!(refused(subscribe(&registry, "new", None)), unavailable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_refusing_new_streams_still_lets_its_running_ones_continue_and_be_followed() {
+    let (mut at_max_streams, mut past_90_percent_of_bytes) = (config(), config());
+    at_max_streams.max_streams = 2;
+    // The first frame costs its 4 KiB arena plus 64: 4160, past 90% of 4600.
+    past_90_percent_of_bytes.max_total_bytes = 4600;
+    for (limit, config) in [
+        ("max_streams", at_max_streams),
+        ("max_total_bytes", past_90_percent_of_bytes),
+    ] {
+        let registry = Registry::new(config);
+        let _waiting = events(subscribe(&registry, "pending", None));
+        let mut first = publish(&registry, "running", None).unwrap();
+        assert_eq!(first.push(&data(&["a"])), None, "{limit}");
+        ok(first.finish());
+        assert_eq!(
+            publish(&registry, "new", None).err(),
+            Some((503, json!({"error": "unavailable"}))),
+            "{limit}"
+        );
+        let mut follower = events(subscribe(&registry, "running", None));
+        let mut continuing = publish(&registry, "running", Some(1))
+            .unwrap_or_else(|refusal| panic!("{limit}: {refusal:?}"));
+        assert_eq!(
+            continuing.push(&[&data(&["b"])[..], END].concat()),
+            None,
+            "{limit}"
+        );
+        assert_eq!(
+            rest(&mut follower),
+            [RETRY, &frame(1, "a"), &frame(2, "b"), &end(2)].concat()
+        );
+        assert!(publish(&registry, "pending", None).is_ok(), "{limit}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_line_is_taken_when_the_stream_and_the_server_have_no_room_for_another_frame() {
+    let mut config = config();
+    // The first frame costs its 4 KiB arena plus 64: it fills both.
+    (config.defaults.max_stream_bytes, config.max_total_bytes) = (4160, 4160);
+    let registry = Registry::new(config);
+    let mut publisher = publish(&registry, "s", None).unwrap();
+    assert_eq!(publisher.push(&data(&["a"])), None);
+    drop(publisher);
+    assert_eq!(publish(&registry, "new", None).err().unwrap().0, 503);
+    let mut continuing = publish(&registry, "s", Some(1)).unwrap();
+    assert_eq!(continuing.push(END), None);
+    assert_eq!(
+        ok(continuing.finish()),
+        json!({"stream": "s", "lastEventId": 1, "closed": true, "outcome": "end"})
+    );
 }
 
 /// Runs the lag check through one of its one-second windows, its 10 ms timer firing `late` after
@@ -1121,6 +1360,139 @@ async fn an_apps_slot_and_bytes_come_back_once_its_stream_ends() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn every_way_a_stream_closes_gives_back_exactly_the_slot_and_bytes_it_took() {
+    // After a first frame of 4160 bytes, a second takes the stream past 4200 bytes; the timeouts
+    // need nothing more.
+    let second_frame = &data(&["b"])[..];
+    let closings = [
+        ("end", END),
+        ("publisher", FAIL),
+        ("too_large", second_frame),
+        ("server_full", second_frame),
+        ("app_full", second_frame),
+        ("publisher_idle", &[]),
+        ("max_duration", &[]),
+        ("publisher_timeout", &[]),
+    ];
+    // Watched, its frames are let go when its subscriber leaves; else as it closes.
+    for ((how, last), watched) in closings
+        .into_iter()
+        .flat_map(|closing| [(closing, true), (closing, false)])
+    {
+        let mut config = config();
+        (config.defaults.max_streams, config.defaults.max_bytes) = (1, 4500);
+        let five = Duration::from_secs(5);
+        match how {
+            "too_large" => config.defaults.max_stream_bytes = 4200,
+            "server_full" => config.max_total_bytes = 4200,
+            "app_full" => config.defaults.max_bytes = 4200,
+            "publisher_idle" => config.defaults.stream_idle_timeout = five,
+            "max_duration" => config.defaults.max_stream_duration = five,
+            "publisher_timeout" => config.defaults.pending_timeout = five,
+            _ => {}
+        }
+        let registry = started(config).await;
+        let subscriber = events(subscribe(&registry, "s", None));
+        let behind = watched.then_some(subscriber);
+        if how != "publisher_timeout" {
+            let mut publisher = publish(&registry, "s", None).unwrap();
+            publisher.push(&[&data(&["a"])[..], last].concat());
+        }
+        if last.is_empty() {
+            wait(6).await;
+        }
+        if let Some(mut behind) = behind {
+            rest(&mut behind);
+        }
+        let case = format!("{how}, watched: {watched}");
+        let app = stats_of(&registry, APP);
+        assert_eq!(app["totals"]["closed"][how], 1, "{case}");
+        let nothing = json!({"streams": 0, "subscribers": 0, "bytes": 0, "largestStreamBytes": 0});
+        assert_eq!(app["now"], nothing, "{case}");
+        let mut next_stream = publish(&registry, "next", None)
+            .unwrap_or_else(|refusal| panic!("{case}: {refusal:?}"));
+        assert_eq!(next_stream.push(&data(&["a"])), None, "{case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_byte_a_stream_took_comes_back_however_its_frames_were_sized_and_it_closed() {
+    let mut config = config();
+    config.max_total_bytes = 500_000;
+    config.defaults.max_bytes = 300_000;
+    config.defaults.max_frame_bytes = 70_000;
+    config.defaults.max_stream_bytes = 200_000;
+    let registry = Registry::new(config);
+    let own = OwnLimits::default();
+    let mut seed: u64 = 7;
+    let mut random = move |below: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    let sizes = [
+        1, 60, 900, 3_000, 4_050, 8_150, 8_200, 9_000, 20_000, 39_000,
+    ];
+    let nothing = json!({"streams": 0, "subscribers": 0, "bytes": 0, "largestStreamBytes": 0});
+    for round in 0..30 {
+        let streams: Vec<(&str, String)> = (0..2 + random(3))
+            .map(|n| (["a", "b"][n % 2], format!("r{round}s{n}")))
+            .collect();
+        let mut subscribers: Vec<SubscriberBody> = streams
+            .iter()
+            .map(|(app, id)| events(registry.subscribe(app, &own, id, None, &Arc::default())))
+            .collect();
+        let mut publishers: Vec<Option<PublishSession>> = streams
+            .iter()
+            .map(|(app, id)| registry.publish(app, &own, id, None).ok())
+            .collect();
+        for _ in 0..random(80) {
+            let at = random(streams.len());
+            let Some(publisher) = &mut publishers[at] else {
+                continue;
+            };
+            let line = json!({ "data": "x\n".repeat(sizes[random(sizes.len())] / 2) });
+            if publisher.push(format!("{line}\n").as_bytes()).is_some() {
+                publishers[at] = None;
+            }
+            if random(2) == 0 {
+                let _ = poll(&mut subscribers[random(streams.len())]);
+            }
+        }
+        for mut publisher in publishers.into_iter().flatten() {
+            assert_eq!(publisher.push([END, FAIL][random(2)]), None);
+            ok(publisher.finish());
+        }
+        drop(subscribers);
+        for app in ["a", "b"] {
+            assert_eq!(stats_of(&registry, app)["now"], nothing, "round {round}");
+        }
+    }
+    for reason in ["too_large", "server_full", "app_full"] {
+        let closed = |app| {
+            stats_of(&registry, app)["totals"]["closed"][reason]
+                .as_u64()
+                .unwrap()
+        };
+        assert!(closed("a") + closed("b") > 0, "{reason}");
+    }
+    // The server's memory, which no stats show, is back too: frames with their own allocation,
+    // their 14 bytes of SSE text around the data and 64 more each, fill it to the byte.
+    let mut whole_server = OwnLimits::default();
+    whole_server.set("max_bytes", "500000").unwrap();
+    whole_server.set("max_stream_bytes", "1000000").unwrap();
+    let mut filling = registry
+        .publish("whole", &whole_server, "fill", None)
+        .unwrap();
+    for cost in [70_000; 7].into_iter().chain([10_000]) {
+        assert_eq!(filling.push(&data(&[&"x".repeat(cost - 78)])), None);
+    }
+    let refusal = error(filling.push(&data(&["x"])).unwrap());
+    assert_eq!(refusal.1["reason"], "server_full");
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_apps_own_limits_apply_to_its_new_streams_only() {
     let registry = Registry::new(config());
     let mut old = publish(&registry, "old", None).unwrap();
@@ -1196,6 +1568,40 @@ async fn a_drain_fails_the_streams_still_running_after_the_grace() {
         error(publisher.closed_answer()).1["reason"],
         "server_shutdown"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn while_draining_a_reconnect_still_learns_how_its_stream_ended_never_503() {
+    let registry = Registry::new(config());
+    let mut ended = publish(&registry, "ended", None).unwrap();
+    ended.push(&[&data(&["a", "b"])[..], END].concat());
+    let mut held = publish(&registry, "held", None).unwrap();
+    held.push(&data(&["a"]));
+    let _behind = events(subscribe(&registry, "held", None));
+    held.push(FAIL);
+    tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.drain().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(registry.is_draining());
+    for (id, resume, owed) in [
+        ("ended", Some("2"), end(2)),
+        ("ended", None, gone(r#"{"outcome":"end","lastEventId":2}"#)),
+        ("held", Some("1"), fail("publisher", 1)),
+        (
+            "held",
+            None,
+            gone(r#"{"outcome":"fail","reason":"publisher","lastEventId":1}"#),
+        ),
+        ("unknown", Some("1"), gone(UNKNOWN)),
+    ] {
+        assert_eq!(
+            received(&registry, id, resume),
+            [RETRY, &owed].concat(),
+            "{id} {resume:?}"
+        );
+    }
 }
 
 // Heartbeat and batching.
@@ -1392,6 +1798,31 @@ async fn the_stats_count_what_each_app_did() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bytes_in_is_exactly_the_sse_text_subscribers_receive_for_any_line_breaks() {
+    let registry = Registry::new(config());
+    let mut publisher = publish(&registry, "s", None).unwrap();
+    let line_breaks = [
+        "\r", "\n", "\r\n", "\n\r", "\r\r", "\n\n", "\r\r\n", "\r\n\n",
+    ];
+    let lines: String = line_breaks
+        .iter()
+        .flat_map(|line_break| {
+            [
+                json!({ "data": format!("{line_break}a{line_break}{line_break}b{line_break}") }),
+                json!({ "event": "token", "data": line_break }),
+            ]
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(publisher.push(lines.as_bytes()), None);
+    let received = next(&mut events(subscribe(&registry, "s", None)));
+    assert_eq!(
+        stats_of(&registry, APP)["totals"]["bytesIn"],
+        received.len() - RETRY.len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn every_subscriber_leaves_once_with_its_reason() {
     let mut config = config();
     config.send_timeout = Duration::from_secs(5);
@@ -1581,6 +2012,15 @@ async fn a_read_names_the_apps_it_wants_each_once_and_changes_nothing() {
     assert!(apps(&registry, Some(&[])).is_empty());
     let read = || registry.stats(None).json()["apps"].clone();
     assert_eq!(read(), read());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_names_the_apps_it_asks_for_in_the_order_it_asks_not_the_order_they_were_counted() {
+    let registry = Registry::new(config());
+    let own = OwnLimits::default();
+    let _publishers = ["a", "b", "c"].map(|app| registry.publish(app, &own, "s", None).unwrap());
+    let named = ["c", "unknown", "a", "c"].map(str::to_owned);
+    assert_eq!(apps(&registry, Some(&named)), ["c", "a"]);
 }
 
 #[tokio::test(start_paused = true)]

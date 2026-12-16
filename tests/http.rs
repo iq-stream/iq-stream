@@ -1,6 +1,6 @@
 //! The HTTP layer end to end, over real TCP connections: publish and send timeouts, CORS,
-//! routing, where tokens and ids may come from, media types, headers, health and shutdown, and
-//! the stats of an app and of the operator.
+//! routing, where tokens and ids may come from, media types, headers, HTTP/2 floods, health and
+//! shutdown, the stats of an app and of the operator, and what the logs never hold.
 
 mod common;
 
@@ -24,6 +24,7 @@ use tokio::time::{sleep, timeout};
 
 const ID: &str = "http-layer-stream-0001";
 const METRICS_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+const ENHANCE_YOUR_CALM: u32 = 0xb;
 
 fn status(response: &str) -> &str {
     &response[9..12]
@@ -113,6 +114,25 @@ fn hpack_int(out: &mut Vec<u8>, prefix: u8, mut value: usize) {
         value >>= 7;
     }
     out.push(value as u8);
+}
+
+/// A raw HTTP/2 connection, its preface and empty SETTINGS sent.
+async fn h2_raw(addr: SocketAddr) -> TcpStream {
+    let mut conn = open(addr, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+    conn.write_all(&h2_frame(4, 0, 0, &[])).await.unwrap();
+    conn
+}
+
+/// The header block of a `GET` of `path`: `:method GET` and `:scheme http` indexed, `:path` and
+/// `:authority` literal.
+fn hpack_get(path: &str) -> Vec<u8> {
+    let mut headers = vec![0x82, 0x86];
+    for (index, value) in [(4, path), (1, "iq")] {
+        headers.push(index);
+        hpack_int(&mut headers, 7, value.len());
+        headers.extend_from_slice(value.as_bytes());
+    }
+    headers
 }
 
 fn h2_subscribe(id: &str) -> hyper::Request<Empty<Bytes>> {
@@ -305,6 +325,30 @@ async fn a_connection_without_a_request_is_closed_after_the_idle_timeout_http2_i
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_head_sent_a_byte_a_second_is_cut_30_seconds_after_it_began() {
+    let addr = server(&[]).await;
+    for method in ["POST", "GET"] {
+        let start = tokio::time::Instant::now();
+        let head = format!("{method} /{ID} HTTP/1.1\r\nHost: x\r\nX-Slow: ");
+        let mut conn = open(addr, &head).await;
+        // A byte a second, until the server closes the connection.
+        let mut byte = [0];
+        while start.elapsed() < Duration::from_secs(60)
+            && timeout(Duration::from_secs(1), conn.read(&mut byte))
+                .await
+                .is_err()
+        {
+            conn.write_all(b"a").await.unwrap();
+        }
+        let closed = start.elapsed();
+        assert!(
+            (Duration::from_secs(29)..=Duration::from_secs(31)).contains(&closed),
+            "{method} closed after {closed:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_subscription_keeps_its_connection_past_the_idle_timeout() {
     let addr = server(&[("HTTP2", "1"), ("PENDING_TIMEOUT_MS", "600000")]).await;
     let mut conn = open(addr, &subscribe(ID, None)).await;
@@ -459,6 +503,38 @@ async fn pipelined_publishes_share_a_connection_until_another_request_ends_it() 
 }
 
 #[tokio::test]
+async fn requests_pipelined_after_a_chunked_body_with_trailers_are_each_answered() {
+    let addr = server(&[]).await;
+    let (first, second) = ("http-layer-trailers-1", "http-layer-trailers-2");
+    let mut conn = chunked_publish(addr, first).await;
+    let body = chunk("{\"data\":\"a\"}\n") + "0;last=yes\r\nX-Trailer: 1\r\nX-Other: 2\r\n\r\n";
+    let next = keep_open(publish(
+        second,
+        &mint(Scope::Publish, second),
+        "",
+        "{\"data\":\"b\"}\n",
+    ));
+    let health = "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n";
+    conn.write_all(format!("{body}{next}{health}").as_bytes())
+        .await
+        .unwrap();
+    let mut all = String::new();
+    timeout(Duration::from_secs(5), conn.read_to_string(&mut all))
+        .await
+        .expect("the connection closes after the last answer")
+        .unwrap();
+    let answers: Vec<&str> = all.split("HTTP/1.1 ").skip(1).collect();
+    assert_eq!(answers.len(), 3, "{all}");
+    for (answer, id) in answers.iter().zip([first, second]) {
+        assert_eq!(
+            json(answer),
+            json!({"stream": id, "lastEventId": 1, "closed": false})
+        );
+    }
+    assert_eq!(json(answers[2]), json!({"status": "ok"}));
+}
+
+#[tokio::test]
 async fn a_publish_in_a_form_only_hyper_reads_is_answered_all_the_same() {
     let addr = server(&[]).await;
     let id = "http-layer-http10-001";
@@ -488,6 +564,37 @@ async fn a_publish_with_a_broken_chunk_gets_400_and_its_stream_stays_open() {
     let token = mint(Scope::Publish, id);
     let more = publish(id, &token, "Last-Event-ID: 1\r\n", "{\"data\":\"b\"}\n");
     assert_eq!(json(&send(addr, more).await)["lastEventId"], 2);
+}
+
+#[tokio::test]
+async fn a_publish_with_a_malformed_framing_header_is_400_and_reaches_no_stream() {
+    let addr = server(&[]).await;
+    let token = mint(Scope::Publish, ID);
+    let frame = "{\"data\":\"a\"}\n";
+    let chunked = chunk(frame) + "0\r\n\r\n";
+    let framed = |body: &str, framing: &str| {
+        let length = format!("Content-Length: {}", body.len());
+        publish(ID, &token, "", body).replace(&length, framing)
+    };
+    let malformed = [
+        framed(frame, "Content-Length: 13\r\nContent-Length: 0"),
+        framed(frame, "Content-Length: 0\r\nContent-Length: 13"),
+        framed(frame, "Content-Length: +13"),
+        framed(frame, "Content-Length: 13x"),
+        framed(frame, "Content-Length: -1"),
+        framed(&chunked, "Transfer-Encoding: chunked, identity"),
+        framed(&chunked, "Transfer-Encoding: identity"),
+        framed(&chunked, "Transfer-Encoding: xchunked"),
+        framed(&chunked, "Transfer-Encoding : chunked"),
+        framed(&chunked, "Transfer-Encoding:\r\n chunked"),
+        framed(&chunked, "Transfer-Encoding: chunked").replace("HTTP/1.1", "HTTP/1.0"),
+    ];
+    for request in malformed {
+        let answer = send(addr, request.clone()).await;
+        assert_eq!(status(&answer), "400", "{request}");
+    }
+    let continued = send(addr, publish(ID, &token, "Last-Event-ID: 1\r\n", "")).await;
+    assert_eq!(json(&continued), json!({"error": "stream_unknown"}));
 }
 
 #[tokio::test]
@@ -531,6 +638,34 @@ async fn a_stalled_http2_stream_leaves_the_others_on_its_connection_alone() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stalled_http2_stream_that_was_let_go_is_reset_when_its_client_reads_again() {
+    let settings = [
+        ("HTTP2", "1"),
+        ("SEND_TIMEOUT_MS", "1000"),
+        ("MAX_STREAM_BYTES", "67108864"),
+    ];
+    let addr = server(&settings).await;
+    let (mut sender, connection) = h2(addr).await;
+    tokio::spawn(connection);
+    let stalled = sender.send_request(h2_subscribe(ID)).await.unwrap();
+    let frames = format!("{{\"data\":\"{}\"}}\n", "x".repeat(10_000)).repeat(30);
+    let answer = send(addr, publish(ID, &mint(Scope::Publish, ID), "", &frames)).await;
+    assert_eq!(json(&answer)["lastEventId"], 30);
+    sleep(Duration::from_secs(5)).await;
+    let mut body = stalled.into_body();
+    let end = loop {
+        match timeout(Duration::from_secs(30), body.frame())
+            .await
+            .unwrap()
+        {
+            Some(Ok(_)) => {}
+            end => break end,
+        }
+    };
+    assert!(matches!(end, Some(Err(_))), "the stream ended cleanly");
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_http2_client_that_leaves_a_ping_unanswered_is_closed_after_send_timeout() {
     // Pinged 20 s after its request, it is closed 100 s later.
     ping_unanswered("100000", 115, 121).await;
@@ -552,17 +687,9 @@ async fn ping_unanswered(send_timeout_ms: &str, open_at: u64, closed_by: u64) {
     ];
     let addr = server(&env).await;
     let start = tokio::time::Instant::now();
-    let mut conn = open(addr, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
-    conn.write_all(&h2_frame(4, 0, 0, &[])).await.unwrap();
-    // A GET of ID: `:method GET` and `:scheme http` indexed, `:path` and `:authority` literal.
-    let mut headers = vec![0x82, 0x86];
+    let mut conn = h2_raw(addr).await;
     let path = format!("/{ID}?token={}", mint(Scope::Subscribe, ID));
-    for (index, value) in [(4, path.as_str()), (1, "iq")] {
-        headers.push(index);
-        hpack_int(&mut headers, 7, value.len());
-        headers.extend_from_slice(value.as_bytes());
-    }
-    conn.write_all(&h2_frame(1, 0x5, 1, &headers))
+    conn.write_all(&h2_frame(1, 0x5, 1, &hpack_get(&path)))
         .await
         .unwrap();
     tokio::time::sleep_until(start + Duration::from_secs(open_at)).await;
@@ -593,6 +720,58 @@ async fn an_http2_request_that_races_the_idle_close_runs_to_its_own_end() {
         let data = String::from_utf8_lossy(frame.data_ref().unwrap()).into_owned();
         heartbeats += data.matches(": ping").count();
     }
+}
+
+/// The error code of the GOAWAY a raw HTTP/2 connection gets, the frames before it skipped.
+async fn goaway_code(conn: &mut TcpStream) -> u32 {
+    let read = async {
+        loop {
+            let mut head = [0; 9];
+            conn.read_exact(&mut head)
+                .await
+                .expect("closed without a GOAWAY");
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut payload = vec![0; len as usize];
+            conn.read_exact(&mut payload).await.unwrap();
+            if head[3] == 7 {
+                return u32::from_be_bytes(payload[4..8].try_into().unwrap());
+            }
+        }
+    };
+    timeout(Duration::from_secs(10), read)
+        .await
+        .expect("no GOAWAY within 10 s")
+}
+
+#[tokio::test]
+async fn a_rapid_reset_flood_gets_goaway_enhance_your_calm() {
+    let addr = server(&[("HTTP2", "1")]).await;
+    let mut conn = h2_raw(addr).await;
+    let headers = hpack_get("/healthz");
+    // A hundred requests, each cancelled at once with a RST_STREAM.
+    let flood: Vec<u8> = (0..100u32)
+        .map(|n| 2 * n + 1)
+        .flat_map(|stream| {
+            let cancel = h2_frame(3, 0, stream, &8u32.to_be_bytes());
+            [h2_frame(1, 0x5, stream, &headers), cancel].concat()
+        })
+        .collect();
+    conn.write_all(&flood).await.unwrap();
+    assert_eq!(goaway_code(&mut conn).await, ENHANCE_YOUR_CALM);
+}
+
+#[tokio::test]
+async fn a_continuation_flood_gets_goaway_enhance_your_calm() {
+    let addr = server(&[("HTTP2", "1")]).await;
+    let mut conn = h2_raw(addr).await;
+    // A header block that does not end: CONTINUATION frames of `x-flood: 1`, literal.
+    let mut flood = h2_frame(1, 0x1, 1, &hpack_get("/healthz"));
+    let header = [&[0, 7][..], b"x-flood", &[1], b"1"].concat();
+    for _ in 0..40 {
+        flood.extend(h2_frame(9, 0, 1, &header));
+    }
+    conn.write_all(&flood).await.unwrap();
+    assert_eq!(goaway_code(&mut conn).await, ENHANCE_YOUR_CALM);
 }
 
 #[tokio::test(start_paused = true)]
@@ -689,6 +868,28 @@ async fn preflight_allows_get_with_authorization_and_last_event_id() {
 }
 
 #[tokio::test]
+async fn the_preflight_echoes_only_a_listed_origin_and_varies_on_origin() {
+    let addr = server(&[(
+        "CORS_ALLOWED_ORIGINS",
+        "https://a.example, https://b.example",
+    )])
+    .await;
+    let preflight = |origin: &'static str| async move {
+        let ask = format!("Origin: {origin}\r\nAccess-Control-Request-Method: GET\r\n");
+        request(addr, "OPTIONS", &format!("/{ID}"), &ask).await
+    };
+    let listed = preflight("https://b.example").await;
+    assert_eq!(
+        header(&listed, "access-control-allow-origin"),
+        Some("https://b.example")
+    );
+    assert_eq!(header(&listed, "vary"), Some("Origin"));
+    let lookalike = preflight("https://b.example.evil").await;
+    assert_eq!(header(&lookalike, "access-control-allow-origin"), None);
+    assert_eq!(header(&lookalike, "vary"), Some("Origin"));
+}
+
+#[tokio::test]
 async fn the_root_gives_the_servers_name_and_routes_and_nothing_about_the_host() {
     let addr = server(&[("STATS_KEY", STATS_KEY)]).await;
     let answer = request(addr, "GET", "/", "").await;
@@ -751,6 +952,32 @@ async fn unauthorized_answers_carry_www_authenticate_bearer() {
     for answer in [get, post] {
         assert_eq!(status(&answer), "401", "{answer}");
         assert_eq!(header(&answer, "www-authenticate"), Some("Bearer"));
+    }
+}
+
+#[tokio::test]
+async fn publishes_refused_over_http2_get_their_answer_and_not_a_reset() {
+    let addr = server(&[("HTTP2", "1")]).await;
+    let (mut sender, connection) = h2(addr).await;
+    tokio::spawn(connection);
+    let token = mint(Scope::Publish, ID);
+    for (token, media, status, error) in [
+        ("not-a-token", "application/x-ndjson", 401, "unauthorized"),
+        (token.as_str(), "text/plain", 415, "unsupported_media_type"),
+    ] {
+        let request = hyper::Request::post(format!("http://iq/{ID}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", media)
+            .body(Empty::new())
+            .unwrap();
+        let response = sender.send_request(request).await.expect(error);
+        assert_eq!(response.status(), status);
+        if status == 401 {
+            assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, json!({"error": error}));
     }
 }
 
@@ -819,6 +1046,19 @@ async fn the_last_event_id_query_parameter_resumes_like_the_header() {
     )
     .await;
     assert_eq!(status(&done), "204");
+}
+
+#[tokio::test]
+async fn on_get_the_last_event_id_header_wins_over_the_query_parameter() {
+    let addr = server(&[]).await;
+    // A resume into a stream the server never held gets 200 and iq:gone, a closed one 204.
+    let resume = |query: &'static str, header: &'static str| async move {
+        let target = format!("{}&lastEventId={query}", with_token(ID));
+        let resume = format!("Last-Event-ID: {header}\r\n");
+        status(&request(addr, "GET", &target, &resume).await).to_owned()
+    };
+    assert_eq!(resume("closed", "5").await, "200");
+    assert_eq!(resume("5", "closed").await, "204");
 }
 
 #[tokio::test]
@@ -894,6 +1134,26 @@ async fn a_publisher_still_sending_after_a_413_ends_its_body_and_reads_it() {
     let answer = String::from_utf8_lossy(&answer);
     assert_eq!(status(&answer), "413", "{answer}");
     assert_eq!(json(&answer)["error"], "frame_too_large");
+}
+
+#[tokio::test]
+async fn the_rest_of_a_body_is_read_and_dropped_for_2_seconds_after_an_early_answer() {
+    let addr = server(&[]).await;
+    let refused = publish(ID, "not-a-token", "", "").replace("Length: 0", "Length: 100000000");
+    let mut conn = open(addr, &refused).await;
+    read_until(&mut conn, "unauthorized").await;
+    let answered = Instant::now();
+    let tokens = "{\"data\":\"token\"}\n".repeat(16);
+    while answered.elapsed() < Duration::from_secs(10)
+        && conn.write_all(tokens.as_bytes()).await.is_ok()
+    {
+        sleep(Duration::from_millis(50)).await;
+    }
+    let read_for = answered.elapsed();
+    assert!(
+        (Duration::from_millis(1500)..Duration::from_secs(3)).contains(&read_for),
+        "read for {read_for:?}"
+    );
 }
 
 #[tokio::test]
@@ -1014,6 +1274,25 @@ async fn events_are_gzipped_only_for_a_client_that_accepts_gzip_and_unless_compr
 }
 
 #[tokio::test]
+async fn answers_other_than_200_are_never_compressed_even_for_a_client_that_accepts_gzip() {
+    let addr = server(&[("MAX_STREAMS", "1"), ("MAX_SUBSCRIBERS_PER_STREAM", "1")]).await;
+    let mut subscriber = open(addr, &subscribe(ID, None)).await;
+    read_until(&mut subscriber, "retry: ").await;
+    let unauthorized = request(addr, "GET", &format!("/{ID}"), "Accept-Encoding: gzip\r\n").await;
+    let one_too_many = send(addr, subscribe_accepting("gzip", ID, None)).await;
+    let other = "http-layer-other-0001";
+    let at_capacity = send(addr, subscribe_accepting("gzip", other, None)).await;
+    for (answer, error) in [
+        (unauthorized, "unauthorized"),
+        (one_too_many, "too_many_subscribers"),
+        (at_capacity, "unavailable"),
+    ] {
+        assert_eq!(header(&answer, "content-encoding"), None, "{answer}");
+        assert_eq!(json(&answer), json!({"error": error}));
+    }
+}
+
+#[tokio::test]
 async fn events_are_gzipped_over_http2_too() {
     let addr = server(&[("HTTP2", "1")]).await;
     let (mut sender, connection) = h2(addr).await;
@@ -1128,7 +1407,7 @@ fn body(response: &str) -> &str {
     response.split_once("\r\n\r\n").unwrap().1
 }
 
-/// Every log line written on this thread while the guard lives, as JSON.
+/// Every log line written on this thread while the guard lives, at every level, as JSON.
 struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logs {
@@ -1151,6 +1430,7 @@ fn capture() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
     let subscriber = tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
+        .with_max_level(tracing::Level::TRACE)
         .with_writer(writer)
         .finish();
     (lines, tracing::subscriber::set_default(subscriber))
@@ -1332,6 +1612,20 @@ async fn stats_name_the_apps_the_query_asks_for() {
     assert!(named("/stats?app=demo-app,unknown").await.is_empty());
 }
 
+#[tokio::test]
+async fn metrics_cover_every_app_whatever_app_parameters_ask() {
+    let addr = server(&[("STATS_KEY", STATS_KEY)]).await;
+    let answer = send(addr, publish(ID, &mint(Scope::Publish, ID), "", "")).await;
+    assert_eq!(status(&answer), "200");
+    for target in ["/metrics?app=unknown", "/metrics?app="] {
+        let metrics = operator(addr, target).await;
+        assert!(
+            body(&metrics).contains("\niqstream_streams{app=\"demo-app\"} 1\n"),
+            "{target}: {metrics}"
+        );
+    }
+}
+
 /// A token the server cannot verify says nothing reliable about its app: nothing counts.
 #[tokio::test]
 async fn a_request_refused_before_a_valid_token_counts_for_no_app() {
@@ -1471,6 +1765,21 @@ async fn healthz_takes_an_apps_health_key_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn a_secret_shaped_like_a_health_key_is_still_refused_as_one() {
+    let secret = health_key(SECRET);
+    let addr = server(&[("APP_SECRET", secret.as_str())]).await;
+    let monitoring = health_credentials("demo-app", &secret);
+    let granted = request(addr, "GET", "/healthz", &monitoring).await;
+    assert_eq!(json(&granted)["app"], "demo-app");
+    let with_secret = basic(&format!("demo-app:{secret}"));
+    let refused = request(addr, "GET", "/healthz", &with_secret).await;
+    assert_eq!(
+        (status(&refused), body(&refused)),
+        ("401", r#"{"error":"unauthorized"}"#)
+    );
+}
+
+#[tokio::test]
 async fn a_draining_server_says_so_whatever_the_healthz_request_carries() {
     let (logs, _guard) = capture();
     let server = start(&[]).await;
@@ -1488,4 +1797,32 @@ async fn a_draining_server_says_so_whatever_the_healthz_request_carries() {
         );
     }
     assert!(auth_failures(&logs).is_empty());
+}
+
+#[tokio::test]
+async fn tokens_are_never_logged_even_at_trace_level() {
+    let (logs, _guard) = capture();
+    let addr = server(&[]).await;
+    let publication = mint(Scope::Publish, ID);
+    let subscription = mint(Scope::Subscribe, ID);
+    let elsewhere = mint(Scope::Subscribe, "http-layer-elsewhere-1");
+    let answer = send(addr, publish(ID, &publication, "", "{\"close\":\"end\"}\n")).await;
+    assert_eq!(status(&answer), "200");
+    for (token, expected) in [
+        (&subscription, "200"),
+        (&elsewhere, "403"),
+        (&publication, "401"),
+    ] {
+        let answer = request(addr, "GET", &format!("/{ID}?token={token}"), "").await;
+        assert_eq!(status(&answer), expected);
+    }
+    let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    assert!(logged.contains("auth_failed"), "nothing was captured");
+    for token in [&publication, &subscription, &elsewhere] {
+        let (claims, signature) = token.split_once('.').unwrap();
+        assert!(
+            !logged.contains(claims) && !logged.contains(signature),
+            "{token} in {logged}"
+        );
+    }
 }

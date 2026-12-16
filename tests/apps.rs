@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{SECRET, basic, health_credentials, health_key, json, publish, send, server};
 use iq_stream::auth::{Scope, token};
@@ -305,6 +305,50 @@ async fn database_key_matched_loosely_is_unknown_when_the_query_returns_the_stor
     }
 }
 
+// Without `app_key` among its columns, whatever row the query returns is the app's: a key spliced
+// into the query could return a secret of its own choosing.
+#[tokio::test]
+async fn database_key_written_as_sql_never_chooses_its_own_secret() {
+    let Some(url) = database().await else { return };
+    let addr = server(&[
+        ("APPS_REPOSITORY", "database"),
+        ("APPS_DATABASE_URL", url),
+        (
+            "APPS_DATABASE_QUERY",
+            "SELECT app_secret FROM iq_apps WHERE app_key = $1",
+        ),
+    ])
+    .await;
+    let chosen = "attacker-chosen-secret-0123456789abcdef";
+    let injected = format!("nobody'UNION/**/SELECT/**/'{chosen}'--");
+    assert_eq!(publish_status(addr, &injected, chosen).await, 401);
+}
+
+#[tokio::test]
+async fn database_lookup_is_waited_for_up_to_three_seconds_then_gets_503() {
+    let Some(url) = database().await else { return };
+    let table = apps_table("iq_test_slow_apps", "db-slow", "NULL");
+    let hanging = format!("INSERT INTO iq_test_slow_apps VALUES ('db-hanging', '{STRONG}', NULL)");
+    sql(url, format!("{table}; {hanging}")).await;
+    let addr = server(&[
+        ("APPS_REPOSITORY", "database"),
+        ("APPS_DATABASE_URL", url),
+        (
+            "APPS_DATABASE_QUERY",
+            "SELECT secret FROM iq_test_slow_apps, pg_sleep(CASE $1 WHEN 'db-slow' THEN 1.5 WHEN 'db-hanging' THEN 10 ELSE 0 END) WHERE name = $1",
+        ),
+    ])
+    .await;
+    assert_eq!(publish_status(addr, "db-slow", STRONG).await, 200);
+    let started = Instant::now();
+    assert_eq!(publish_status(addr, "db-hanging", STRONG).await, 503);
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_millis(2900)..Duration::from_secs(4)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_unreachable_redis_stops_startup() {
     let url = format!("redis://127.0.0.1:{}", free_port());
@@ -344,6 +388,17 @@ async fn the_single_app_works_while_the_store_is_down() {
     assert_eq!(&healthz(addr, &swapped).await[9..12], "401");
     let single = health_credentials("demo-app", SECRET);
     assert_eq!(&healthz(addr, &single).await[9..12], "200");
+}
+
+#[tokio::test]
+async fn the_app_of_the_environment_is_never_replaced_by_a_store_app_of_the_same_key() {
+    let Some(url) = redis().await else { return };
+    redis_do(url, &["SET", "iq:app:demo-app", STRONG]).await;
+    let addr = server(&[("APPS_REPOSITORY", "redis"), ("APPS_REDIS_URL", url)]).await;
+    assert_eq!(publish_status(addr, "demo-app", SECRET).await, 200);
+    assert_eq!(publish_status(addr, "demo-app", STRONG).await, 401);
+    let store_app = health_credentials("demo-app", STRONG);
+    assert_eq!(&healthz(addr, &store_app).await[9..12], "401");
 }
 
 #[tokio::test]
@@ -429,6 +484,25 @@ async fn made_up_app_keys_get_503_past_their_budget_while_known_apps_go_on() {
     let unlimited = server(&[redis[0], redis[1], ("APPS_UNKNOWN_KEY_LOOKUPS_PER_S", "0")]).await;
     for n in 0..20 {
         let status = publish_status(unlimited, &format!("redis-made-up-{n}"), STRONG).await;
+        assert_eq!(status, 401);
+    }
+}
+
+#[tokio::test]
+async fn tokens_with_an_app_key_no_app_could_have_never_spend_the_unknown_key_budget() {
+    let Some(url) = redis().await else { return };
+    let addr = server(&[
+        ("APPS_REPOSITORY", "redis"),
+        ("APPS_REDIS_URL", url),
+        ("APPS_UNKNOWN_KEY_LOOKUPS_PER_S", "1"),
+    ])
+    .await;
+    for app in ["", "redis made up", &"a".repeat(257)] {
+        assert_eq!(publish_status(addr, app, STRONG).await, 401, "{app:?}");
+    }
+    // The budget still holds all ten seconds' worth.
+    for n in 0..10 {
+        let status = publish_status(addr, &format!("redis-made-up-{n}"), STRONG).await;
         assert_eq!(status, 401);
     }
 }

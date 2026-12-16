@@ -2,10 +2,10 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::*;
-use iq_stream::auth::Scope;
+use iq_stream::auth::{Scope, token};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -133,6 +133,57 @@ async fn refuses_what_it_must() {
         ),
         "404"
     );
+}
+
+/// A subscription to `id` with `token` in its query.
+fn subscription(id: &str, token: &str) -> String {
+    format!("GET /{id}?token={token} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+}
+
+#[tokio::test]
+async fn a_pub_token_never_authorizes_a_subscription() {
+    let addr = server(&[]).await;
+    let id = "pub-token-stream-0001";
+    let answer = send(addr, subscription(id, &mint(Scope::Publish, id))).await;
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+}
+
+#[tokio::test]
+async fn claims_altered_under_a_genuine_signature_are_unauthorized_never_forbidden() {
+    let addr = server(&[]).await;
+    let (id, other) = ("genuine-stream-00001", "altered-stream-00001");
+    let (genuine, altered) = (mint(Scope::Subscribe, id), mint(Scope::Subscribe, other));
+    let (_, signature) = genuine.split_once('.').unwrap();
+    let (claims, _) = altered.split_once('.').unwrap();
+    let forged = format!("{claims}.{signature}");
+    for stream in [id, other] {
+        let answer = send(addr, subscription(stream, &forged)).await;
+        assert!(answer.starts_with("HTTP/1.1 401"), "{stream}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_token_expiring_further_ahead_than_max_token_ttl_s_is_refused() {
+    let addr = server(&[("MAX_TOKEN_TTL_S", "60")]).await;
+    let id = "far-expiry-stream-01";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let expiring_in = |seconds| {
+        let exp = now.as_secs() + seconds;
+        token::mint(Scope::Publish, "demo-app", SECRET.as_bytes(), id, exp)
+    };
+    let at_the_limit = send(addr, publish(id, &expiring_in(60), "", "")).await;
+    assert!(at_the_limit.starts_with("HTTP/1.1 200"), "{at_the_limit}");
+    let further = send(addr, publish(id, &expiring_in(65), "", "")).await;
+    assert!(further.starts_with("HTTP/1.1 401"), "{further}");
+}
+
+#[tokio::test]
+async fn the_bearer_scheme_is_matched_without_regard_to_case() {
+    let addr = server(&[]).await;
+    let id = "bearer-case-stream-01";
+    let lowercase = publish(id, &mint(Scope::Publish, id), "", "").replace("Bearer", "bearer");
+    let answer = send(addr, lowercase).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
 }
 
 #[tokio::test]

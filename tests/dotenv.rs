@@ -1,5 +1,5 @@
-//! The binary reads `.env` from its working directory, under the variables already set, and runs
-//! the worker threads `WORKERS` asks for.
+//! The binary reads `.env` from its working directory, under the variables already set, runs the
+//! worker threads `WORKERS` asks for, and shuts down on SIGTERM or SIGINT.
 
 mod common;
 
@@ -10,8 +10,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use common::{health_credentials, send};
+use common::{health_credentials, send, subscribe};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
 
@@ -100,6 +101,38 @@ fn the_server_runs_every_worker_thread_it_is_asked_for() {
     let (listening, next) = startup_log("16");
     assert_eq!(listening["workers"], 16);
     assert_eq!(next, None);
+}
+
+#[tokio::test]
+async fn sigterm_or_sigint_fails_what_still_runs_after_the_grace_period_and_exits_with_code_0() {
+    let dir = WorkingDirectory::new("signals", None);
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let port = free_port().to_string();
+        let settings = [
+            ("APP_KEY", "demo-app"),
+            ("APP_SECRET", common::SECRET),
+            ("HOST", "127.0.0.1"),
+            ("PORT", port.as_str()),
+            ("SHUTDOWN_GRACE_MS", "300"),
+            // A machine busy with the other tests must not make the server refuse the stream.
+            ("MAX_LOOP_LAG_MS", "60000"),
+        ];
+        let mut server = Running(iq_stream(&dir.0, &settings).spawn().unwrap());
+        let addr = listening(&server, port.parse().unwrap()).await;
+        let mut subscriber = TcpStream::connect(addr).await.unwrap();
+        let subscription = subscribe("signal-stream-0001", None);
+        subscriber.write_all(subscription.as_bytes()).await.unwrap();
+        let mut head = [0; 12];
+        subscriber.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+        // SAFETY: kill only sends a signal.
+        unsafe { libc::kill(server.0.id() as i32, signal) };
+        let mut events = String::new();
+        subscriber.read_to_string(&mut events).await.unwrap();
+        let fail = "event: iq:fail\ndata: {\"reason\":\"server_shutdown\",\"lastEventId\":0}\n\n";
+        assert!(events.contains(fail), "{signal}: {events}");
+        assert_eq!(server.0.wait().unwrap().code(), Some(0), "{signal}");
+    }
 }
 
 /// What the server started with `WORKERS` set to `workers` logs, without timestamps: the line that

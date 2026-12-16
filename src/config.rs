@@ -337,6 +337,115 @@ mod tests {
     }
 
     #[test]
+    fn settings_left_unset_take_the_defaults_the_readme_gives() {
+        let defaults = config(&[]).unwrap();
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(
+            (defaults.host.as_str(), defaults.port, defaults.workers),
+            ("0.0.0.0", 8080, cpus)
+        );
+        assert_eq!(
+            (defaults.http2, defaults.cors_origins, defaults.log_level),
+            (false, vec!["*".to_owned()], tracing::Level::INFO)
+        );
+        let registry = defaults.registry;
+        assert_eq!((registry.retry_ms, registry.flush_interval), (2_000, None));
+        let ms = Duration::from_millis;
+        assert_eq!(
+            [
+                registry.heartbeat_interval,
+                registry.send_timeout,
+                registry.shutdown_grace,
+            ],
+            [ms(15_000), ms(60_000), ms(30_000)]
+        );
+        assert_eq!(registry.max_total_bytes, memory_limit() / 2);
+        let limits = registry.defaults;
+        assert_eq!(limits.max_stream_subscribers, None);
+        assert_eq!(
+            [
+                limits.max_stream_bytes,
+                limits.max_subscribers_per_stream,
+                limits.max_frame_bytes,
+            ],
+            [10 << 20, 10, 65_536]
+        );
+        assert_eq!(
+            [
+                limits.max_stream_duration,
+                limits.pending_timeout,
+                limits.stream_idle_timeout,
+                limits.publish_read_timeout,
+            ],
+            [ms(3_600_000), ms(30_000), ms(120_000), ms(60_000)]
+        );
+        let apps = defaults.apps;
+        assert_eq!(
+            (apps.cache_ttl, apps.cache_stale, apps.max_token_ttl_s),
+            (ms(60_000), ms(300_000), 3_600)
+        );
+        let total = config(&[("MAX_TOTAL_BYTES", "4096")]).unwrap().registry;
+        assert_eq!(
+            (total.max_total_bytes, total.defaults.max_bytes),
+            (4096, 4096)
+        );
+        let redis = config(&[("APPS_REPOSITORY", "redis")]).unwrap();
+        assert!(matches!(
+            redis.apps.repository,
+            Some(RepositoryConfig::Redis { url, prefix, hash: None, limits_prefix: None })
+                if url == "redis://localhost:6379" && prefix == "iq:app:"
+        ));
+    }
+
+    #[test]
+    fn every_setting_it_cannot_use_stops_it_with_a_message_naming_the_variable() {
+        let positive = [
+            "WORKERS",
+            "PORT",
+            "PLAIN_PORT",
+            "MAX_TOTAL_BYTES",
+            "MAX_BYTES_PER_APP",
+            "MAX_STREAM_SUBSCRIBERS_PER_APP",
+            "MAX_STREAM_BYTES",
+            "MAX_SUBSCRIBERS_PER_STREAM",
+            "MAX_FRAME_BYTES",
+            "MAX_STREAM_DURATION_MS",
+            "PENDING_TIMEOUT_MS",
+            "STREAM_IDLE_TIMEOUT_MS",
+            "PUBLISH_READ_TIMEOUT_MS",
+            "RETRY_MS",
+            "HEARTBEAT_INTERVAL_MS",
+            "SEND_TIMEOUT_MS",
+            "RETENTION_MS",
+            "SHUTDOWN_GRACE_MS",
+            "MAX_LOOP_LAG_MS",
+            "MAX_TOKEN_TTL_S",
+        ];
+        for name in positive {
+            for value in ["0", "-1", "1.5", "ten"] {
+                let message = format!("{name} must be a positive integer");
+                assert_eq!(
+                    config(&[(name, value)]).err(),
+                    Some(message),
+                    "{name}={value}"
+                );
+            }
+        }
+        for (setting, named) in [
+            (("PORT", "65536"), "PORT"),
+            (("HTTP2", "yes"), "HTTP2"),
+            (("LOG_LEVEL", "verbose"), "LOG_LEVEL"),
+            (("TLS_CERT_FILE", "/etc/iq/cert.pem"), "TLS_KEY_FILE"),
+            (("APPS_REPOSITORY", "mongodb"), "APPS_REPOSITORY"),
+            (("APPS_REPOSITORY", "database"), "APPS_DATABASE_URL"),
+            (("APP_SECRET", ""), "APP_SECRET"),
+        ] {
+            let error = config(&[setting]).err().unwrap_or_default();
+            assert!(error.contains(named), "{setting:?}: {error:?}");
+        }
+    }
+
+    #[test]
     fn the_overload_limit_is_200_ms_unless_max_loop_lag_ms_says_otherwise() {
         let lag = |settings| config(settings).unwrap().registry.max_loop_lag;
         assert_eq!(lag(&[]), Duration::from_millis(200));

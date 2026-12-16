@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use iq_stream::auth::Scope;
 use iq_stream::{Config, Server};
 use rcgen::{CertifiedKey, KeyPair};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
@@ -27,8 +29,8 @@ use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::version::TLS12;
 use tokio_rustls::rustls::{
-    ClientConfig, DEFAULT_VERSIONS, NamedGroup, ProtocolVersion, RootCertStore,
-    SupportedProtocolVersion,
+    ClientConfig, ClientConnection, DEFAULT_VERSIONS, HandshakeKind, NamedGroup, ProtocolVersion,
+    RootCertStore, StreamOwned, SupportedProtocolVersion,
 };
 
 type Pair = CertifiedKey<KeyPair>;
@@ -286,6 +288,73 @@ async fn a_client_limited_to_tls_1_2_is_served_and_the_others_get_tls_1_3() {
     );
 }
 
+/// What `/healthz` answers a client of `config` over a new connection, and the client's side of
+/// its TLS session. The request goes as early data when the session it resumes allows that.
+fn healthz_with_early_data(
+    addr: SocketAddr,
+    config: Arc<ClientConfig>,
+) -> (String, ClientConnection) {
+    let request = b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let localhost = ServerName::try_from("localhost").unwrap();
+    let mut session = ClientConnection::new(config, localhost).unwrap();
+    let sent_early = session
+        .early_data()
+        .map(|mut early| early.write_all(request).unwrap())
+        .is_some();
+    let tcp = std::net::TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut stream = StreamOwned::new(session, tcp);
+    if !sent_early {
+        stream.write_all(request).unwrap();
+    }
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    (String::from_utf8_lossy(&answer).into_owned(), stream.conn)
+}
+
+#[tokio::test]
+async fn a_reconnecting_client_resumes_its_tls_session_without_early_data() {
+    let pair = pair();
+    let files = Files::new("resumption", &pair, &pair);
+    let addr = https(&files, &[]).await;
+    let mut roots = RootCertStore::empty();
+    roots.add(pair.cert.der().clone()).unwrap();
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.enable_early_data = true;
+    let config = Arc::new(config);
+    let reconnected = tokio::task::spawn_blocking(move || {
+        healthz_with_early_data(addr, config.clone());
+        healthz_with_early_data(addr, config)
+    });
+    let (answer, session) = reconnected.await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_eq!(session.handshake_kind(), Some(HandshakeKind::Resumed));
+    assert!(!session.is_early_data_accepted(), "0-RTT data was accepted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tls_handshake_that_never_finishes_is_dropped_after_10_seconds() {
+    let pair = pair();
+    let files = Files::new("handshake-timeout", &pair, &pair);
+    let addr = https(&files, &[]).await;
+    let start = tokio::time::Instant::now();
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    // Half a ClientHello, as a client that stalls mid-handshake sends.
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(&[0x16, 0x03, 0x01, 0x02, 0x00, 0x01])
+        .await
+        .unwrap();
+    for conn in [&mut silent, &mut stalled] {
+        let mut rest = Vec::new();
+        let read = timeout(Duration::from_secs(11), conn.read_to_end(&mut rest)).await;
+        assert!(read.is_ok(), "the connection is still open after 11 s");
+    }
+    assert!(start.elapsed() >= Duration::from_secs(10));
+}
+
 #[tokio::test]
 async fn certificates_with_rsa_ecdsa_and_ed25519_keys_are_served() {
     let kinds = [
@@ -471,6 +540,17 @@ async fn sighup_loads_a_renewed_pair() {
     files.write(&new, &new);
     hangup();
     until_presented(addr, &new, &[&old, &new]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewed_files_are_taken_within_a_minute_without_sighup() {
+    let (old, new) = (pair(), pair());
+    let files = Files::new("renewed-unsignalled", &old, &old);
+    let addr = https(&files, &[]).await;
+    assert_eq!(presented(addr, &[&old, &new]).await, *old.cert.der());
+    files.write(&new, &new);
+    sleep(Duration::from_secs(61)).await;
+    assert_eq!(presented(addr, &[&old, &new]).await, *new.cert.der());
 }
 
 #[tokio::test]
