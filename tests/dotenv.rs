@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -49,6 +51,21 @@ fn a_dotenv_that_cannot_be_parsed_stops_startup_without_quoting_the_line() {
     let dir = WorkingDirectory::new("unparsed", Some(dotenv));
     let message = ".env: a line cannot be parsed: check its quotes, backslashes and spaces\n";
     assert_eq!(startup_error(&dir.0), message);
+}
+
+#[test]
+fn a_variable_that_is_not_utf8_stops_startup_named_but_not_shown() {
+    let dir = WorkingDirectory::new("not-utf8", None);
+    let latin1 = OsStr::from_bytes(b"latin-1-secret-0123456789abcdef-caf\xe9");
+    let output = iq_stream(&dir.0, &[("APP_KEY", "demo-app")])
+        .env("APP_SECRET", latin1)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "APP_SECRET is not UTF-8, which every variable of the environment must be\n"
+    );
 }
 
 #[test]

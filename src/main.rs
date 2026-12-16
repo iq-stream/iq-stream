@@ -11,7 +11,7 @@ use tracing_subscriber::{fmt, prelude::*};
 fn main() {
     // A variable already set in the environment wins over `.env`.
     let mut env = dotenv().unwrap_or_else(|error| exit(&error));
-    env.extend(std::env::vars());
+    env.extend(variables().unwrap_or_else(|error| exit(&error)));
     let config = Config::from_env(&env).unwrap_or_else(|error| exit(&error));
     // One JSON line per event. LOG_LEVEL applies to the server's own events; libraries only
     // report warnings, so `debug` stays readable.
@@ -49,6 +49,22 @@ fn main() {
         // Lets the last terminal events reach their subscribers.
         tokio::time::sleep(Duration::from_millis(500)).await;
     });
+}
+
+/// The variables of the environment. One that is not UTF-8 stops startup, named but not shown,
+/// as it may be a secret.
+fn variables() -> Result<HashMap<String, String>, String> {
+    std::env::vars_os()
+        .map(|(name, value)| {
+            let name = name.to_string_lossy().into_owned();
+            match value.into_string() {
+                Ok(value) => Ok((name, value)),
+                Err(_) => Err(format!(
+                    "{name} is not UTF-8, which every variable of the environment must be"
+                )),
+            }
+        })
+        .collect()
 }
 
 /// The variables of `.env` in the working directory, when there is one.

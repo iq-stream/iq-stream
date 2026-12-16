@@ -12,7 +12,7 @@ use std::error::Error;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -447,18 +447,29 @@ impl Folder {
     /// for anything: a certificate that cannot be kept would be requested again at every start,
     /// until the authority refuses.
     fn open(path: &Path) -> Result<Self, String> {
+        // SAFETY: geteuid has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        let refused = |problem: String| {
+            format!(
+                "ACME_DIR: {problem}. The folder must belong to the user the server runs as (uid {user}); ACME_DIR can name another folder"
+            )
+        };
+        let cannot_write =
+            |error: io::Error| refused(format!("cannot write in {}: {error}", path.display()));
+        std::fs::create_dir_all(path).map_err(cannot_write)?;
+        let owner = std::fs::metadata(path).map_err(cannot_write)?.uid();
+        // Checked before anything is written there: its owner could plant a link that leads a
+        // write elsewhere.
+        if owner != user {
+            return Err(refused(format!(
+                "{} belongs to uid {owner}",
+                path.display()
+            )));
+        }
         let probe = path.join("writable");
-        std::fs::create_dir_all(path)
-            .and_then(|()| std::fs::write(&probe, ""))
+        std::fs::write(&probe, "")
             .and_then(|()| std::fs::remove_file(&probe))
-            .map_err(|error| {
-                // SAFETY: geteuid has no preconditions.
-                let user = unsafe { libc::geteuid() };
-                format!(
-                    "ACME_DIR: cannot write in {}: {error}. The folder must belong to the user the server runs as (uid {user}); ACME_DIR can name another folder",
-                    path.display()
-                )
-            })?;
+            .map_err(cannot_write)?;
         Ok(Self {
             path: path.to_owned(),
             checks: Mutex::default(),

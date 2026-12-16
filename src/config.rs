@@ -89,6 +89,9 @@ impl Config {
                     .into(),
             );
         }
+        if plain_port == Some(port) {
+            return Err("PLAIN_PORT must differ from PORT, which answers HTTPS".into());
+        }
         let host = env.get("HOST").unwrap_or("0.0.0.0").to_owned();
         let cors_origins: Vec<String> = env
             .get("CORS_ALLOWED_ORIGINS")
@@ -520,6 +523,7 @@ mod tests {
         let tls = [
             ("TLS_CERT_FILE", "/etc/iq/cert.pem"),
             ("TLS_KEY_FILE", "/etc/iq/key.pem"),
+            ("PORT", "443"),
         ];
         let plain_port = |port: &str| {
             let settings = [&tls[..], &[("PLAIN_PORT", port)]].concat();
@@ -529,12 +533,17 @@ mod tests {
         assert_eq!(plain_port("8080"), Ok(Some(8080)));
         let acme = [
             ("ACME_DOMAIN", "stream.example.com"),
+            ("PORT", "443"),
             ("PLAIN_PORT", "8080"),
         ];
         assert_eq!(config(&acme).unwrap().plain_port, Some(8080));
         assert_eq!(
             plain_port("65536"),
             Err("PLAIN_PORT must be at most 65535".to_owned())
+        );
+        assert_eq!(
+            plain_port("443"),
+            Err("PLAIN_PORT must differ from PORT, which answers HTTPS".to_owned())
         );
         assert_eq!(
             config(&[("PLAIN_PORT", "8080")]).map(|config| config.plain_port),

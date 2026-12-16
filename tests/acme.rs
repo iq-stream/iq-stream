@@ -5,7 +5,7 @@
 mod common;
 
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
@@ -201,6 +201,36 @@ fn a_folder_the_server_cannot_write_in_stops_startup_and_the_message_names_the_f
          The folder must belong to the user the server runs as (uid {user}); ACME_DIR can name another folder\n"
     );
     assert_eq!(String::from_utf8(output.stderr).unwrap(), message);
+}
+
+#[test]
+fn a_folder_that_belongs_to_another_user_stops_startup() {
+    let folder = Folder::new("not-owned");
+    let dir = folder.path("acme/localhost");
+    std::fs::create_dir_all(&dir).unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    let other = if user == 65534 { 65533 } else { 65534 };
+    if std::os::unix::fs::chown(&dir, Some(other), Some(other)).is_err() {
+        println!("note: skipping the test of the folder's owner: only root can give it away");
+        return;
+    }
+    let mut command = Server::command(&folder, &free_port(), &[] as &[(&str, &str)]);
+    let mut server = Running(command.spawn().unwrap());
+    let exited = (0..250).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        server.0.try_wait().unwrap()
+    });
+    let code = exited.map(|status| status.code());
+    assert_eq!(code, Some(Some(1)), "it went on in a folder of uid {other}");
+    let mut stderr = String::new();
+    let output = server.0.stderr.as_mut().unwrap();
+    output.read_to_string(&mut stderr).unwrap();
+    let message = format!(
+        "ACME_DIR: {dir} belongs to uid {other}. \
+         The folder must belong to the user the server runs as (uid {user}); ACME_DIR can name another folder\n"
+    );
+    assert_eq!(stderr, message);
 }
 
 async fn assert_without_a_certificate_only_the_plain_port_answers(server: &Server, plain: &str) {
