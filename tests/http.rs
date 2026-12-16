@@ -986,10 +986,10 @@ async fn other_methods_are_405_with_allow() {
         assert_eq!(status(&answer), "405", "{method}");
         assert_eq!(header(&answer, "allow"), Some("GET, POST, OPTIONS"));
     }
-    for method in ["POST", "DELETE", "OPTIONS"] {
+    for method in ["POST", "PUT", "DELETE"] {
         let answer = request(addr, method, "/healthz", "").await;
         assert_eq!(status(&answer), "405", "{method}");
-        assert_eq!(header(&answer, "allow"), Some("GET, HEAD"));
+        assert_eq!(header(&answer, "allow"), Some("GET, HEAD, OPTIONS"));
     }
 }
 
@@ -1402,6 +1402,9 @@ async fn healthz_is_ok_then_draining_during_shutdown() {
     let ok = request(server.addr, "GET", "/healthz", "").await;
     assert_eq!(status(&ok), "200");
     assert_eq!(json(&ok), json!({"status": "ok"}));
+    // HAProxy's health check, unless told otherwise.
+    let haproxy = send(server.addr, "OPTIONS /healthz HTTP/1.0\r\n\r\n".to_owned()).await;
+    assert_eq!(status(&haproxy), "200", "{haproxy}");
     // A waiting subscriber holds the shutdown in its grace period.
     let mut subscriber = open(server.addr, &subscribe(ID, None)).await;
     read_until(&mut subscriber, "retry: ").await;

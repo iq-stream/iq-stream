@@ -124,9 +124,9 @@ With `FLUSH_INTERVAL_MS`, frames a subscriber holds count in `framesOut` when th
 | `publisher_timeout` | Had a subscriber, but no publisher came within `PENDING_TIMEOUT_MS` | The app's backend: it handed out a stream id and never published |
 | `publisher_idle` | Lost its publisher, and no new `POST` continued it within `STREAM_IDLE_TIMEOUT_MS` | The app's backend: it crashed or lost its connection mid-answer |
 | `max_duration` | Ran longer than `MAX_STREAM_DURATION_MS` | Limits: a very long or stuck generation |
-| `too_large` | Went over `MAX_STREAM_BYTES` | Limits: one answer too big |
-| `server_full` | Took the server over `MAX_TOTAL_BYTES` | Capacity: the server, not the app |
-| `app_full` | Took the app over its `MAX_BYTES_PER_APP` | Limits: the app is at its memory share |
+| `too_large` | A frame would have taken it past `MAX_STREAM_BYTES` | Limits: one answer too big |
+| `server_full` | A frame would have taken the server past `MAX_TOTAL_BYTES` | Capacity: the server, not the app |
+| `app_full` | A frame would have taken the app past its `MAX_BYTES_PER_APP` | Limits: the app is at its memory share |
 | `server_shutdown` | Was still running at the end of the shutdown grace period | A deploy or restart |
 
 `left` has one key per reason a subscriber leaves:
@@ -249,6 +249,8 @@ Without credentials, it is the health check for load balancers and orchestrators
 | --- | --- | --- |
 | `200` | `{"status":"ok"}` | Serving |
 | `503` | `{"status":"draining"}` | Shutting down: running streams finish, new ones are refused |
+
+`HEAD` gets the same answer, and so does `OPTIONS`, which HAProxy's health check sends. Any other method gets `405` with `Allow: GET, HEAD, OPTIONS`.
 
 With an app's key and **health key** as HTTP Basic credentials, a `200` also carries that app's stats, the same values as its entry in [`/stats`](#get-stats), whether or not `STATS_KEY` is set. Its counters now come first, at the top level, then `since`, `totals` and `peaks`:
 

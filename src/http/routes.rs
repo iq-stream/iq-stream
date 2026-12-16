@@ -156,8 +156,12 @@ pub(super) async fn handle(
 /// that app's stats. Any `Authorization` header asks for them, so wrong credentials never get the
 /// plain check; a draining server says so whatever the request carries.
 async fn health(request: &Request<Incoming>, state: &State) -> Response<Body> {
-    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        let allow = HeaderValue::from_static("GET, HEAD");
+    // OPTIONS too: HAProxy's health check sends it unless told otherwise.
+    if !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) {
+        let allow = HeaderValue::from_static("GET, HEAD, OPTIONS");
         return with(
             json(Answer::error(405, "method_not_allowed")),
             header::ALLOW,

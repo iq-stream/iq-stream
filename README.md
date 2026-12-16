@@ -272,7 +272,7 @@ A browser reconnects with the same URL, so a `sub` token should stay valid for t
 
 ## Operate it
 
-**Endpoints.** `POST /<stream id>` publishes, `GET /<stream id>` subscribes (token in `?token=` or `Authorization: Bearer`), `OPTIONS /<stream id>` answers browsers' CORS preflight, and `GET /healthz`, or `HEAD`, answers `200 {"status":"ok"}` while the server serves and `503 {"status":"draining"}` while it shuts down: point your load balancer's health check there. With an app's key and health key, it also gives that app's stats. With `STATS_KEY`, `GET /stats` and `GET /metrics` give the operator every app's stats. `GET /` gives the server's name and its routes, the same for everyone.
+**Endpoints.** `POST /<stream id>` publishes, `GET /<stream id>` subscribes (token in `?token=` or `Authorization: Bearer`), `OPTIONS /<stream id>` answers browsers' CORS preflight, and `GET /healthz` (or `HEAD`, or the `OPTIONS` HAProxy sends) answers `200 {"status":"ok"}` while the server serves and `503 {"status":"draining"}` while it shuts down: point your load balancer's health check there. With an app's key and health key, it also gives that app's stats. With `STATS_KEY`, `GET /stats` and `GET /metrics` give the operator every app's stats. `GET /` gives the server's name and its routes, the same for everyone.
 
 **Health.** Without credentials, `/healthz` is the plain check above and reveals nothing about any app. With an app's key and **health key** as HTTP Basic credentials, a `200` also carries that app's stats, and never another app's: its counters now, its totals since `since` and its peaks of the last five minutes, the same values as its entry in `/stats`, with or without `STATS_KEY`:
 
@@ -489,7 +489,7 @@ oras cp -r --from-oci-layout iq-stream:latest registry.internal/iq-stream:latest
 | `RETRY_MS` | `2000` | How long a browser waits before reconnecting |
 | `HEARTBEAT_INTERVAL_MS` | `15000` | How often a quiet connection gets a comment, so nothing on its way closes it for being idle |
 | `RETENTION_MS` | `60000` | How long a stream that ended is remembered, to answer late reconnects |
-| `SEND_TIMEOUT_MS` | `60000` | How long a browser may take none of the events waiting for it before it is let go (its connection is closed, or over HTTP/2 its stream), and how long an HTTP/2 connection may leave a ping unanswered (at least 20 seconds) |
+| `SEND_TIMEOUT_MS` | `60000` | How long a browser may take none of the events waiting for it before it is let go (its connection is closed, or over HTTP/2 its stream, which is reset once the client reads again), and how long an HTTP/2 connection may leave a ping unanswered (at least 20 seconds) |
 
 ### Limits
 
