@@ -277,6 +277,20 @@ async fn a_handler_that_serves_every_request_gives_the_answers_of_no_handler() {
 }
 
 #[tokio::test]
+async fn a_subscription_hyper_refuses_as_malformed_opens_no_stream_as_without_a_handler() {
+    let settings = [("STATS_KEY", STATS_KEY)];
+    let without = server(&settings).await;
+    let with = start_with(Arc::new(PassThrough), &settings).await.addr;
+    let malformed = subscribe(ID, None).replace("Host: x\r\n", "Host: x\r\nContent-Length: x\r\n");
+    for addr in [without, with] {
+        assert_eq!(status(&send(addr, malformed.clone()).await), "400");
+        // An app with nothing counted has no stats yet.
+        let opened = app_stats(addr).await["totals"]["streams"].as_u64();
+        assert_eq!(opened.unwrap_or_default(), 0);
+    }
+}
+
+#[tokio::test]
 async fn a_request_whose_handler_clears_creates_opens_no_stream() {
     let handler = Deciding::new(|request| {
         request.creates = None;

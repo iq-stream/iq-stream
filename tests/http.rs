@@ -546,6 +546,24 @@ async fn a_publish_in_a_form_only_hyper_reads_is_answered_all_the_same() {
 }
 
 #[tokio::test]
+async fn a_head_request_over_http2_gets_its_status_and_no_body() {
+    let addr = server(&[("HTTP2", "1")]).await;
+    let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
+    let (mut sender, connection) = http2::handshake(TokioExecutor::new(), io).await.unwrap();
+    tokio::spawn(connection);
+    let stream = format!("/{ID}");
+    for (target, status) in [("/healthz", 200), ("/", 405), (stream.as_str(), 405)] {
+        let request = hyper::Request::head(format!("http://iq{target}"))
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), status, "{target}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "", "{target}");
+    }
+}
+
+#[tokio::test]
 async fn an_http2_publish_whose_body_ends_with_trailers_publishes_its_frames() {
     let addr = server(&[("HTTP2", "1")]).await;
     let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
@@ -1166,20 +1184,23 @@ async fn a_publisher_still_sending_after_a_413_ends_its_body_and_reads_it() {
 async fn the_rest_of_a_body_is_read_and_dropped_for_2_seconds_after_an_early_answer() {
     let addr = server(&[]).await;
     let refused = publish(ID, "not-a-token", "", "").replace("Length: 0", "Length: 100000000");
-    let mut conn = open(addr, &refused).await;
-    read_until(&mut conn, "unauthorized").await;
-    let answered = Instant::now();
-    let tokens = "{\"data\":\"token\"}\n".repeat(16);
-    while answered.elapsed() < Duration::from_secs(10)
-        && conn.write_all(tokens.as_bytes()).await.is_ok()
-    {
-        sleep(Duration::from_millis(50)).await;
+    // Over HTTP/1.0, hyper reads the publish, not the server itself.
+    for refused in [refused.clone(), refused.replace("HTTP/1.1", "HTTP/1.0")] {
+        let mut conn = open(addr, &refused).await;
+        read_until(&mut conn, "unauthorized").await;
+        let answered = Instant::now();
+        let tokens = "{\"data\":\"token\"}\n".repeat(16);
+        while answered.elapsed() < Duration::from_secs(10)
+            && conn.write_all(tokens.as_bytes()).await.is_ok()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let read_for = answered.elapsed();
+        assert!(
+            (Duration::from_millis(1500)..Duration::from_secs(3)).contains(&read_for),
+            "read for {read_for:?}: {refused}"
+        );
     }
-    let read_for = answered.elapsed();
-    assert!(
-        (Duration::from_millis(1500)..Duration::from_secs(3)).contains(&read_for),
-        "read for {read_for:?}"
-    );
 }
 
 #[tokio::test]
@@ -1278,7 +1299,12 @@ async fn events_are_gzipped_only_for_a_client_that_accepts_gzip_and_unless_compr
         (encoding, dechunked(&response))
     };
     let addr = server(&[]).await;
-    for accepted in ["gzip", "deflate, GZIP;q=0.8, br"] {
+    // The last lists them on two lines.
+    for accepted in [
+        "gzip",
+        "deflate, GZIP;q=0.8, br",
+        "br\r\nAccept-Encoding: gzip",
+    ] {
         let (encoding, body) = answer(addr, subscribe_accepting(accepted, ID, Some("5"))).await;
         assert_eq!(encoding.as_deref(), Some("gzip"), "{accepted}");
         assert_eq!(gzip_reader(&body).finish().unwrap(), gone.as_bytes());

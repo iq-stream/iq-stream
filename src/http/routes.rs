@@ -417,9 +417,13 @@ pub(super) async fn subscribing(
     }
 }
 
-/// Whether `Accept-Encoding` lists gzip, and not with `q=0`, which refuses it.
+/// Whether `Accept-Encoding`, on as many lines as it takes, lists gzip, and not with `q=0`, which
+/// refuses it.
 fn accepts_gzip(headers: &HeaderMap) -> bool {
-    let mut codings = text(headers, header::ACCEPT_ENCODING).split(',');
+    let lists = headers.get_all(header::ACCEPT_ENCODING).iter();
+    let mut codings = lists
+        .filter_map(|list| list.to_str().ok())
+        .flat_map(|list| list.split(','));
     codings.any(|coding| {
         let (name, weight) = coding.split_once(';').unwrap_or((coding, ""));
         let refused = weight

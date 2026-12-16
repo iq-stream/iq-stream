@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
-use hyper::Version;
 use hyper::service::service_fn;
+use hyper::{Method, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use sha2::{Digest, Sha256};
@@ -303,8 +303,13 @@ async fn serve_hyper<I>(
                 Version::HTTP_2 => Arc::default(),
                 _ => requests.cut.clone(),
             };
+            // hyper leaves out the body of an answer to `HEAD` over HTTP/1, not over HTTP/2.
+            let bodiless = request.method() == Method::HEAD && request.version() == Version::HTTP_2;
             async move {
-                let response = routes::handle(request, &state, &cut, subscribing).await;
+                let mut response = routes::handle(request, &state, &cut, subscribing).await;
+                if bodiless {
+                    *response.body_mut() = routes::Body::Left(Default::default());
+                }
                 Ok::<_, Infallible>(response.map(|body| Counted { body, _open: open }))
             }
         }

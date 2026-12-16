@@ -13,18 +13,21 @@
 //! the connection, so that no later publish on it reaches hyper's reading.
 //!
 //! With a handler, the server also reads the heads of HTTP/1.1 subscriptions, so that they can be
-//! handed over from here.
+//! handed over from here; not one that announces a body, which hyper reads, or refuses, before a
+//! stream is opened for it.
 
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Buf, Bytes, BytesMut};
 use hyper::Uri;
-use hyper::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{
+    CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue, TRANSFER_ENCODING,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, Sleep, sleep, timeout_at};
 
 use super::routes::{self, HandedOver, Next, PublishBody, Subscribing, Unopened};
 use super::{IDLE_TIMEOUT, State};
@@ -49,7 +52,7 @@ pub(super) enum Served<I> {
     Closed,
     /// A request for hyper to serve, with the bytes already read before the rest, and how the
     /// subscription is served when its head was read here.
-    Hyper(Rewind<I>, Option<Box<Subscribing>>),
+    Hyper(Lingering<I>, Option<Box<Subscribing>>),
 }
 
 /// Serves the publishes a connection carries, until it closes or carries something else.
@@ -64,13 +67,13 @@ where
             Head::Closed => return Served::Closed,
             Head::Other => {
                 let prefix = buf.freeze();
-                return Served::Hyper(Rewind { prefix, inner: io }, None);
+                return Served::Hyper(Lingering::new(prefix, io), None);
             }
             Head::Subscribe(subscribe) => {
                 return match serve_subscribe(&mut io, &mut buf, &subscribe, state).await {
                     Some(route) => {
                         let prefix = buf.freeze();
-                        Served::Hyper(Rewind { prefix, inner: io }, Some(Box::new(route)))
+                        Served::Hyper(Lingering::new(prefix, io), Some(Box::new(route)))
                     }
                     None => Served::Closed,
                 };
@@ -366,6 +369,9 @@ fn subscribe_head(request: &httparse::Request, len: usize) -> Option<Subscribe> 
     let mut headers = HeaderMap::with_capacity(request.headers.len());
     for header in request.headers.iter() {
         let name = HeaderName::from_bytes(header.name.as_bytes()).ok()?;
+        if name == CONTENT_LENGTH || name == TRANSFER_ENCODING {
+            return None;
+        }
         headers.append(name, HeaderValue::from_bytes(header.value).ok()?);
     }
     Some(Subscribe {
@@ -599,6 +605,75 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Rewind<I> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// A connection for hyper, read on and dropped after hyper shuts it down, as [`linger`] does
+/// after the server's own answers: hyper closes a connection on the body it left unread.
+pub(super) struct Lingering<I> {
+    io: Rewind<I>,
+    /// When the reading after the shutdown ends, once it has begun.
+    until: Option<Pin<Box<Sleep>>>,
+}
+
+impl<I> Lingering<I> {
+    fn new(prefix: Bytes, io: I) -> Self {
+        let io = Rewind { prefix, inner: io };
+        Self { io, until: None }
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for Lingering<I> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<I: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Lingering<I> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.until.is_none() {
+            ready!(Pin::new(&mut this.io).poll_shutdown(cx))?;
+        }
+        let until = this.until.get_or_insert_with(|| Box::pin(sleep(LINGER)));
+        let mut dropped = [0; READ_ROOM];
+        while until.as_mut().poll(cx).is_pending() {
+            let mut read = ReadBuf::new(&mut dropped);
+            match Pin::new(&mut this.io).poll_read(cx, &mut read) {
+                Poll::Ready(Ok(())) if !read.filled().is_empty() => {}
+                Poll::Ready(_) => break,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
