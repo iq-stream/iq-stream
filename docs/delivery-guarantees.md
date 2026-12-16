@@ -14,7 +14,7 @@ A subscriber may connect before the publisher: the stream waits for it, up to `P
 
 While a stream runs, the server keeps every frame of it. A subscriber that connects late receives every frame from the first. One that reconnects receives exactly the frames after the last id it saw, then the live ones, with nothing missed or repeated in between. `EventSource` does this by itself: after a dropped connection it waits the `retry:` interval the server sends (`RETRY_MS`, 2 s by default), reconnects and sends the `Last-Event-ID` header. A client that manages its own connection can pass the id as the `lastEventId` query parameter instead.
 
-Every subscriber reads at its own pace. The server writes to it a buffer at a time, each once the browser has read the one before, whether it is catching up on frames it missed or following live ones. So a slow browser never holds back another, and is never dropped for being slow: when it falls behind, it gets the frames it missed from the stream as soon as it reads again, in order. A browser that stops reading altogether costs the server one buffer, never the whole stream, and its connection is closed (over HTTP/2, only its stream) once it has taken nothing for `SEND_TIMEOUT_MS` (60 s by default) while events wait for it. Over HTTP/2, the server also pings a connection it has heard nothing from for 20 seconds, and closes it if the answer, which arrives after the data sent before it, takes longer than `SEND_TIMEOUT_MS` or 20 seconds, whichever is longer (with its socket full, only its streams end then, and the connection closes up to 90 seconds later). `EventSource` then reconnects and resumes as after any other drop.
+Every subscriber reads at its own pace. The server writes to it a buffer at a time, each once the browser has read the one before, whether it is catching up on frames it missed or following live ones. So a slow browser never holds back another, and is never dropped for being slow: when it falls behind, it gets the frames it missed from the stream as soon as it reads again, in order. A browser that stops reading altogether costs the server one buffer, never the whole stream, and its connection is closed (over HTTP/2, only its stream, which is reset once the client reads again) once it has taken nothing for `SEND_TIMEOUT_MS` (60 s by default) while events wait for it. Over HTTP/2, the server also pings a connection it has heard nothing from for 20 seconds, and closes it if the answer, which arrives after the data sent before it, takes longer than `SEND_TIMEOUT_MS` or 20 seconds, whichever is longer (with its socket full, only its streams end then, and the connection closes up to 90 seconds later). `EventSource` then reconnects and resumes as after any other drop.
 
 So, as long as a stream runs, a subscriber that keeps reconnecting receives every frame, in order, exactly once.
 
@@ -33,9 +33,9 @@ A publisher ends a stream with a close line, `{"close":"end"}` when it finished 
 | `publisher_timeout` | No publisher came within `PENDING_TIMEOUT_MS` |
 | `publisher_idle` | The publisher left, and none came back within `STREAM_IDLE_TIMEOUT_MS` |
 | `max_duration` | The stream ran for `MAX_STREAM_DURATION_MS` |
-| `too_large` | The stream's frames reached `MAX_STREAM_BYTES` |
-| `server_full` | The server's running streams reached `MAX_TOTAL_BYTES` |
-| `app_full` | The app's running streams reached `MAX_BYTES_PER_APP` |
+| `too_large` | A frame would have taken the stream's frames past `MAX_STREAM_BYTES` |
+| `server_full` | A frame would have taken the server's running streams past `MAX_TOTAL_BYTES` |
+| `app_full` | A frame would have taken the app's running streams past `MAX_BYTES_PER_APP` |
 | `server_shutdown` | The server stopped, and the shutdown grace period ran out |
 
 Except for `MAX_TOTAL_BYTES` and the shutdown grace period, which hold for the whole server, the settings named here are the defaults: an app can have limits of its own in their place, which then decide (see [Limits per app](../README.md#limits-per-app)).

@@ -2,13 +2,14 @@
 //! cannot be used stops the server with a message naming its variable.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::auth::{AppsConfig, RepositoryConfig, token};
 use crate::stream::{Limits, RegistryConfig};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub host: String,
     pub port: u16,
@@ -31,6 +32,27 @@ pub struct Config {
     pub stats_key: Option<String>,
     pub registry: RegistryConfig,
     pub apps: AppsConfig,
+}
+
+/// Printed settings may end up in logs, so their secrets print as `<hidden>`: `STATS_KEY` here,
+/// and in [`AppsConfig`] `APP_SECRET` and the store's URL, which may hold a password.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("workers", &self.workers)
+            .field("tls", &self.tls)
+            .field("plain_port", &self.plain_port)
+            .field("http2", &self.http2)
+            .field("compression", &self.compression)
+            .field("cors_origins", &self.cors_origins)
+            .field("log_level", &self.log_level)
+            .field("stats_key", &self.stats_key.as_ref().map(|_| "<hidden>"))
+            .field("registry", &self.registry)
+            .field("apps", &self.apps)
+            .finish()
+    }
 }
 
 /// How the server gets the certificate it answers HTTPS with.
@@ -101,6 +123,9 @@ impl Config {
             .filter(|origin| !origin.is_empty())
             .map(str::to_owned)
             .collect();
+        if cors_origins.len() > 1 && cors_origins.iter().any(|origin| origin == "*") {
+            return Err("CORS_ALLOWED_ORIGINS must be * alone, or origins without it".into());
+        }
         Ok(Config {
             host,
             port: u16::try_from(port).map_err(|_| "PORT must be at most 65535")?,
@@ -438,6 +463,10 @@ mod tests {
             (("PORT", "65536"), "PORT"),
             (("HTTP2", "yes"), "HTTP2"),
             (("LOG_LEVEL", "verbose"), "LOG_LEVEL"),
+            (
+                ("CORS_ALLOWED_ORIGINS", "https://a.example,*"),
+                "CORS_ALLOWED_ORIGINS",
+            ),
             (("TLS_CERT_FILE", "/etc/iq/cert.pem"), "TLS_KEY_FILE"),
             (("APPS_REPOSITORY", "mongodb"), "APPS_REPOSITORY"),
             (("APPS_REPOSITORY", "database"), "APPS_DATABASE_URL"),
@@ -445,6 +474,22 @@ mod tests {
         ] {
             let error = config(&[setting]).err().unwrap_or_default();
             assert!(error.contains(named), "{setting:?}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_print_without_their_secrets() {
+        let stats_key = ("STATS_KEY", "stats-key-of-32-bytes-0123456789ab");
+        let redis = ("APPS_REDIS_URL", "redis://:pass-r@redis");
+        let database = ("APPS_DATABASE_URL", "postgres://u:pass-d@db");
+        for (repository, url) in [("redis", redis), ("database", database)] {
+            let settings = [stats_key, ("APPS_REPOSITORY", repository), url];
+            let printed = format!("{:?}", config(&settings).unwrap());
+            for secret in ["a-secret-of-32-bytes", "stats-key-of-32-bytes", "pass-"] {
+                assert!(!printed.contains(secret), "{secret}: {printed}");
+            }
+            let single = r#"single: Some(("app", "<hidden>"))"#;
+            assert!(printed.contains(single), "{printed}");
         }
     }
 

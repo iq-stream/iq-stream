@@ -272,7 +272,7 @@ A browser reconnects with the same URL, so a `sub` token should stay valid for t
 
 ## Operate it
 
-**Endpoints.** `POST /<stream id>` publishes, `GET /<stream id>` subscribes (token in `?token=` or `Authorization: Bearer`), `OPTIONS /<stream id>` answers browsers' CORS preflight, and `GET /healthz` answers `200 {"status":"ok"}` while the server serves and `503 {"status":"draining"}` while it shuts down: point your load balancer's health check there. With an app's key and health key, it also gives that app's stats. With `STATS_KEY`, `GET /stats` and `GET /metrics` give the operator every app's stats. `GET /` gives the server's name and its routes, the same for everyone.
+**Endpoints.** `POST /<stream id>` publishes, `GET /<stream id>` subscribes (token in `?token=` or `Authorization: Bearer`), `OPTIONS /<stream id>` answers browsers' CORS preflight, and `GET /healthz`, or `HEAD`, answers `200 {"status":"ok"}` while the server serves and `503 {"status":"draining"}` while it shuts down: point your load balancer's health check there. With an app's key and health key, it also gives that app's stats. With `STATS_KEY`, `GET /stats` and `GET /metrics` give the operator every app's stats. `GET /` gives the server's name and its routes, the same for everyone.
 
 **Health.** Without credentials, `/healthz` is the plain check above and reveals nothing about any app. With an app's key and **health key** as HTTP Basic credentials, a `200` also carries that app's stats, and never another app's: its counters now, its totals since `since` and its peaks of the last five minutes, the same values as its entry in `/stats`, with or without `STATS_KEY`:
 
@@ -318,7 +318,7 @@ scrape_configs:
 
 [docs/stats.md](docs/stats.md) explains what every value and every metric means, and how to read them.
 
-**Shutdown.** On `SIGTERM` or `SIGINT`, new streams get `503` while running ones get up to `SHUTDOWN_GRACE_MS` (30 s) to finish; those still open then end with `iq:fail` and the reason `server_shutdown`, and the process exits with code 0. Give your supervisor a stop timeout above the grace period.
+**Shutdown.** On `SIGTERM` or `SIGINT`, new streams get `503` while running ones get up to `SHUTDOWN_GRACE_MS` (30 s) to finish; those still open then end with `iq:fail` and the reason `server_shutdown`, and the process exits with code 0. Give your supervisor a stop timeout above the grace period. `SIGHUP` stops nothing: it has the certificate files checked at once, when there are any.
 
 **Logs.** One JSON line per event on stdout: `listening` at startup, `stream_closed` for each stream with how it ended, `certificate_requested` and `certificate_issued` when the server gets its own certificate, warnings such as `app_lookup_failed`, `app_lookups_limited`, `app_limits_invalid`, `certificate_check_unanswered`, `certificate_request_failed`, `certificate_reload_failed` or `loop_lagging`, the error `certificate_not_kept`, and `auth_failed` for a `/stats` or `/metrics` request without the right key, or a `/healthz` request with wrong credentials. `LOG_LEVEL=debug` adds stream creation, subscribers and publish answers. Tokens, secrets and stream contents are never logged.
 
@@ -460,7 +460,7 @@ oras cp -r --from-oci-layout iq-stream:latest registry.internal/iq-stream:latest
 | `HTTP2` | `0` | `1` adds HTTP/2 |
 | `FLUSH_INTERVAL_MS` | `0` | How long a browser's chunks may wait for more, to leave together |
 | `COMPRESSION` | `1` | `0` sends events as plain text, even to the clients that accept gzip |
-| `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated origins allowed to subscribe from a browser |
+| `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated origins allowed to subscribe from a browser, or `*` alone for every origin |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
 | `SHUTDOWN_GRACE_MS` | `30000` | How long running streams get to finish on shutdown |
 | `STATS_KEY` | none | The operator's key to `GET /stats` and `GET /metrics`, sent as `Authorization: Bearer`: at least 32 printable ASCII characters, without spaces. Unset, neither route exists. See [docs/stats.md](docs/stats.md) |

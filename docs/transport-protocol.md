@@ -13,7 +13,7 @@ The rule that follows: **a subscriber can pass every event outside the `iq:` nam
 
 ## Publishing
 
-`POST /:id` with `Content-Type: application/x-ndjson` and a `pub` token in `Authorization: Bearer`, over HTTP/1.1. A publish with a `?token=` gets `401`, even with the header: tokens in URLs end up in proxy logs. The body is one JSON object per line, and each line is one of three kinds:
+`POST /:id` with `Content-Type: application/x-ndjson` and a `pub` token in `Authorization: Bearer`, over HTTP/1.1, or over HTTP/2 on a server that has `HTTP2` on, with the same answers. A publish with a `?token=` gets `401`, even with the header: tokens in URLs end up in proxy logs. The body is one JSON object per line, and each line is one of three kinds:
 
 | Line | Form | Meaning |
 | --- | --- | --- |
@@ -37,9 +37,9 @@ The response to a publish:
 
 `lastEventId` counts data frames only. `outcome` is present once the stream is closed, and `reason` when it closed with `fail`. When the server closed it during the request, the response also carries `error`: `stream_too_large` (`413`) or `stream_closed` (`409`).
 
-A publish to a stream that is already closed gets `409` before any of its body is read, with `{"error":"stream_closed","outcome":"fail","reason":"max_duration"}` (`reason` only for `fail`). The other errors: `400 invalid_frame` and `413 frame_too_large` with the `line` number, `400 invalid_body` when the body's framing breaks (the stream stays open), `400 invalid_last_event_id`, `409 publisher_active`, `409 stream_unknown`, `415`, `429 app_limit`, `503`.
+A publish to a stream that is already closed gets `409` before any of its body is read, with `{"error":"stream_closed","outcome":"fail","reason":"max_duration"}` (`reason` only for `fail`). The other errors: `400 invalid_frame` and `413 frame_too_large` with the `line` number, `400 invalid_body` when the body's framing breaks (the stream stays open, unless a close line came before), `400 invalid_last_event_id`, `409 publisher_active`, `409 stream_unknown`, `415`, `429 app_limit`, `503`.
 
-A request that sends nothing, not even an empty line, for `PUBLISH_READ_TIMEOUT_MS` gets `408` with `"error":"read_timeout"`, and its connection closes. The stream stays open: a new `POST` continues it, as long as it comes within `STREAM_IDLE_TIMEOUT_MS`. The server always answers before it lets go of a request, since a bare close would reach a publisher behind a proxy as an error of the proxy's own, such as `502`. When it answers before the body's end, it reads and drops the rest of the body for up to 2 seconds before it closes the connection, so a publisher that ends its body once it sees the answer can still read it.
+A request that sends nothing, not even an empty line, for `PUBLISH_READ_TIMEOUT_MS` gets `408` with `"error":"read_timeout"`, and its connection closes (over HTTP/2, only its stream). The stream stays open, unless a close line came before, as `closed` then says: a new `POST` continues it, as long as it comes within `STREAM_IDLE_TIMEOUT_MS`. The server always answers before it lets go of a request, since a bare close would reach a publisher behind a proxy as an error of the proxy's own, such as `502`. When it answers before the body's end, it reads and drops the rest of the body for up to 2 seconds before it closes the connection, so a publisher that ends its body once it sees the answer can still read it.
 
 ### Continuing a stream
 
@@ -102,9 +102,9 @@ Fail reasons:
 | `publisher_timeout` | No publisher came within `PENDING_TIMEOUT_MS` |
 | `publisher_idle` | The publisher left, and none came back within `STREAM_IDLE_TIMEOUT_MS` |
 | `max_duration` | It ran for `MAX_STREAM_DURATION_MS` |
-| `too_large` | Its frames reached `MAX_STREAM_BYTES` |
-| `server_full` | The server's running streams reached `MAX_TOTAL_BYTES` |
-| `app_full` | The app's running streams reached `MAX_BYTES_PER_APP` |
+| `too_large` | A frame would have taken its frames past `MAX_STREAM_BYTES` |
+| `server_full` | A frame would have taken the server's running streams past `MAX_TOTAL_BYTES` |
+| `app_full` | A frame would have taken the app's running streams past `MAX_BYTES_PER_APP` |
 | `server_shutdown` | The server stopped, and its shutdown grace period ran out |
 
 Except for `MAX_TOTAL_BYTES` and the shutdown grace period, which hold for the whole server, the settings named here are the defaults: an app can have limits of its own in their place, which then decide (see [Limits per app](../README.md#limits-per-app)).
@@ -131,7 +131,7 @@ How the server answers each case:
 
 ## Guarantees
 
-For every subscription answered `200`, the subscriber receives the data events it is owed, in order and exactly once each, and then exactly one terminal control event. The server writes them as fast as the subscriber reads, never faster, and never drops a subscriber for reading slowly; it lets it go only once it has taken nothing for `SEND_TIMEOUT_MS`, closing its connection (over HTTP/2, only its stream), and closes an HTTP/2 connection once a ping has waited that long, at least 20 s, for its answer behind the data sent before it. That holds when the stream closes while the subscriber is behind too: it goes on receiving the rest at its own pace, for up to `RETENTION_MS` after the close, and then the terminal event.
+For every subscription answered `200`, the subscriber receives the data events it is owed, in order and exactly once each, and then exactly one terminal control event. The server writes them as fast as the subscriber reads, never faster, and never drops a subscriber for reading slowly; it lets it go only once it has taken nothing for `SEND_TIMEOUT_MS`, closing its connection (over HTTP/2, only its stream, which is reset once the client reads again), and closes an HTTP/2 connection once a ping has waited that long, at least 20 s, for its answer behind the data sent before it. That holds when the stream closes while the subscriber is behind too: it goes on receiving the rest at its own pace, for up to `RETENTION_MS` after the close, and then the terminal event.
 
 If the connection drops first, a reconnect with the last id received continues from there while the stream runs. After the close, a reconnect gets the terminal event if it had every frame, and `iq:gone` otherwise, even while the frames are still kept for subscribers that were connected at the close. After `RETENTION_MS`, or after the server lost the stream, a reconnect with a data id gets `iq:gone`, and one that had no frame yet waits for the stream as for a new one.
 

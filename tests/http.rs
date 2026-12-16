@@ -986,6 +986,11 @@ async fn other_methods_are_405_with_allow() {
         assert_eq!(status(&answer), "405", "{method}");
         assert_eq!(header(&answer, "allow"), Some("GET, POST, OPTIONS"));
     }
+    for method in ["POST", "DELETE", "OPTIONS"] {
+        let answer = request(addr, method, "/healthz", "").await;
+        assert_eq!(status(&answer), "405", "{method}");
+        assert_eq!(header(&answer, "allow"), Some("GET, HEAD"));
+    }
 }
 
 #[tokio::test]

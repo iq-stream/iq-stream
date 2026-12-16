@@ -41,6 +41,9 @@ fn main() {
             .unwrap_or_else(|error| exit(&error));
         let mut terminate =
             signal(SignalKind::terminate()).unwrap_or_else(|error| exit(&error.to_string()));
+        // SIGHUP has certificate files checked at once. Without them, it must not stop the server
+        // as it stops a process that does not listen for it.
+        let _hangup = signal(SignalKind::hangup()).unwrap_or_else(|error| exit(&error.to_string()));
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = terminate.recv() => {}

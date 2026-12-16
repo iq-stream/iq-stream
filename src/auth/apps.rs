@@ -2,6 +2,7 @@
 //! it works while a store is down, and a store, Redis or a database, whose answers are cached.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ const MISS_LOOKUPS: usize = 4;
 const BURST_S: f64 = 10.0;
 const LOOKUP_REFUSED: &str = "too many lookups of app keys not known to exist";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AppsConfig {
     /// `APP_KEY` and `APP_SECRET`.
     pub single: Option<(String, String)>,
@@ -38,7 +39,7 @@ pub struct AppsConfig {
     pub max_token_ttl_s: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum RepositoryConfig {
     Redis {
         url: String,
@@ -50,6 +51,46 @@ pub enum RepositoryConfig {
         url: String,
         query: Option<String>,
     },
+}
+
+/// Printed without `APP_SECRET`, as [`crate::Config`] is.
+impl fmt::Debug for AppsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let single = self.single.as_ref().map(|(key, _)| (key, "<hidden>"));
+        f.debug_struct("AppsConfig")
+            .field("single", &single)
+            .field("repository", &self.repository)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("cache_stale", &self.cache_stale)
+            .field("unknown_key_lookups_per_s", &self.unknown_key_lookups_per_s)
+            .field("max_token_ttl_s", &self.max_token_ttl_s)
+            .finish()
+    }
+}
+
+/// Printed without its URL, which may hold a password, as [`crate::Config`] is.
+impl fmt::Debug for RepositoryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Redis {
+                url: _,
+                prefix,
+                hash,
+                limits_prefix,
+            } => f
+                .debug_struct("Redis")
+                .field("url", &"<hidden>")
+                .field("prefix", prefix)
+                .field("hash", hash)
+                .field("limits_prefix", limits_prefix)
+                .finish(),
+            Self::Database { url: _, query } => f
+                .debug_struct("Database")
+                .field("url", &"<hidden>")
+                .field("query", query)
+                .finish(),
+        }
+    }
 }
 
 /// What a store answers for a known app. Limits that cannot be used are kept as the reason why:

@@ -1,5 +1,5 @@
 //! The binary reads `.env` from its working directory, under the variables already set, runs the
-//! worker threads `WORKERS` asks for, and shuts down on SIGTERM or SIGINT.
+//! worker threads `WORKERS` asks for, and shuts down on SIGTERM or SIGINT, never on SIGHUP.
 
 mod common;
 
@@ -121,7 +121,7 @@ fn the_server_runs_every_worker_thread_it_is_asked_for() {
 }
 
 #[tokio::test]
-async fn sigterm_or_sigint_fails_what_still_runs_after_the_grace_period_and_exits_with_code_0() {
+async fn only_sigterm_or_sigint_stops_it_failing_what_runs_after_the_grace_period_with_code_0() {
     let dir = WorkingDirectory::new("signals", None);
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let port = free_port().to_string();
@@ -142,6 +142,10 @@ async fn sigterm_or_sigint_fails_what_still_runs_after_the_grace_period_and_exit
         let mut head = [0; 12];
         subscriber.read_exact(&mut head).await.unwrap();
         assert_eq!(&head, b"HTTP/1.1 200");
+        // SAFETY: kill only sends a signal.
+        unsafe { libc::kill(server.0.id() as i32, libc::SIGHUP) };
+        sleep(Duration::from_millis(200)).await;
+        assert!(server.0.try_wait().unwrap().is_none(), "SIGHUP stopped it");
         // SAFETY: kill only sends a signal.
         unsafe { libc::kill(server.0.id() as i32, signal) };
         let mut events = String::new();
