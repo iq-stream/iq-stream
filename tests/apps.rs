@@ -7,7 +7,8 @@ mod common;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{SECRET, basic, health_credentials, health_key, json, publish, send, server};
@@ -283,6 +284,26 @@ async fn database_key_in_a_char_column_starts_and_is_found() {
     assert_eq!(publish_status(addr, "db-char-key", STRONG).await, 200);
 }
 
+// Returned as char(n) beside such a key, a column no row of which the driver reads stops startup,
+// rather than failing every lookup.
+#[tokio::test]
+async fn database_char_column_beside_a_key_compared_with_one_stops_startup() {
+    let Some(url) = database().await else { return };
+    let table = apps_table("iq_test_char_column_apps", "db-char-column", "NULL");
+    let retyped = "ALTER TABLE iq_test_char_column_apps ALTER COLUMN name TYPE char(16)";
+    sql(url, format!("{table}; {retyped}")).await;
+    let settings = [
+        ("APPS_REPOSITORY", "database"),
+        ("APPS_DATABASE_URL", url),
+        (
+            "APPS_DATABASE_QUERY",
+            "SELECT secret, name AS app_key FROM iq_test_char_column_apps WHERE name = $1",
+        ),
+    ];
+    let error = startup_error(&settings).await;
+    assert!(error.contains("APPS_DATABASE_QUERY"), "{error}");
+}
+
 // A database may match keys more loosely than the server tells apps apart, as MySQL's default
 // collation does: each spelling of a key would be an app of its own, with limits of its own.
 #[tokio::test]
@@ -347,6 +368,19 @@ async fn database_lookup_is_waited_for_up_to_three_seconds_then_gets_503() {
         (Duration::from_millis(2900)..Duration::from_secs(4)).contains(&waited),
         "{waited:?}"
     );
+}
+
+#[tokio::test]
+async fn redis_lookup_is_waited_for_up_to_three_seconds() {
+    let Some(url) = redis().await else { return };
+    redis_do(url, &["SET", "iq:app:redis-slow", STRONG]).await;
+    let (url, frozen) = freezable_relay(url).await;
+    let addr = server(&[("APPS_REPOSITORY", "redis"), ("APPS_REDIS_URL", &url)]).await;
+    frozen.store(true, Ordering::SeqCst);
+    let publishing = tokio::spawn(publish_status(addr, "redis-slow", STRONG));
+    sleep(Duration::from_millis(1500)).await;
+    frozen.store(false, Ordering::SeqCst);
+    assert_eq!(publishing.await.unwrap(), 200);
 }
 
 #[tokio::test]
@@ -419,6 +453,26 @@ async fn an_answer_is_reused_for_the_cache_ttl() {
     sleep(Duration::from_millis(2000)).await;
     assert_eq!(publish_status(addr, "redis-cached", RENEWED).await, 200);
     assert_eq!(publish_status(addr, "redis-cached", STRONG).await, 401);
+}
+
+// Past the TTL a known app's answer still serves, but the first request to find it stale starts
+// its refresh: an app deleted from the store is refused from then on, not up to a second later.
+#[tokio::test]
+async fn a_stale_answer_is_refreshed_by_the_first_request_past_the_cache_ttl() {
+    let Some(url) = redis().await else { return };
+    redis_do(url, &["SET", "iq:app:redis-revoked", STRONG]).await;
+    let settings = [
+        ("APPS_REPOSITORY", "redis"),
+        ("APPS_REDIS_URL", url),
+        ("APPS_CACHE_TTL_MS", "300"),
+    ];
+    let addr = server(&settings).await;
+    assert_eq!(publish_status(addr, "redis-revoked", STRONG).await, 200);
+    redis_do(url, &["DEL", "iq:app:redis-revoked"]).await;
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(publish_status(addr, "redis-revoked", STRONG).await, 200);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(publish_status(addr, "redis-revoked", STRONG).await, 401);
 }
 
 #[tokio::test]
@@ -589,6 +643,57 @@ fn free_port() -> u16 {
 /// The Redis `url` through a relay whose task, once aborted, is a store gone down: it refuses new
 /// connections and has dropped the open ones.
 async fn relay(url: &str) -> (String, JoinHandle<()>) {
+    let (url, store, listener) = relayed(url).await;
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        while let Ok((mut client, _)) = listener.accept().await {
+            let store = store.clone();
+            connections.spawn(async move {
+                if let Ok(mut store) = TcpStream::connect(store).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut store).await;
+                }
+            });
+        }
+    });
+    (url, task)
+}
+
+/// The Redis `url` through a relay that holds the store's answers back while `frozen` is set: a
+/// store that hangs, its connections open.
+async fn freezable_relay(url: &str) -> (String, Arc<AtomicBool>) {
+    let (url, store, listener) = relayed(url).await;
+    let frozen = Arc::new(AtomicBool::new(false));
+    let gate = frozen.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (store, gate) = (store.clone(), gate.clone());
+            tokio::spawn(async move {
+                let Ok(store) = TcpStream::connect(store).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut store_read, mut store_write) = store.into_split();
+                tokio::spawn(
+                    async move { tokio::io::copy(&mut client_read, &mut store_write).await },
+                );
+                let mut answer = [0; 16 * 1024];
+                while let Ok(read @ 1..) = store_read.read(&mut answer).await {
+                    while gate.load(Ordering::SeqCst) {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    if client_write.write_all(&answer[..read]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (url, frozen)
+}
+
+/// A listener to stand in for the Redis store of `url`: the URL that leads to it instead, and the
+/// store's address.
+async fn relayed(url: &str) -> (String, String, TcpListener) {
     let (scheme, rest) = url.split_once("://").unwrap();
     let start = rest.find('@').map_or(0, |at| at + 1);
     let end = rest[start..]
@@ -605,18 +710,7 @@ async fn relay(url: &str) -> (String, JoinHandle<()>) {
         listener.local_addr().unwrap(),
         &rest[end..]
     );
-    let task = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        while let Ok((mut client, _)) = listener.accept().await {
-            let store = store.clone();
-            connections.spawn(async move {
-                if let Ok(mut store) = TcpStream::connect(store).await {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut store).await;
-                }
-            });
-        }
-    });
-    (url, task)
+    (url, store, listener)
 }
 
 async fn redis_do(url: &str, command: &[&str]) {

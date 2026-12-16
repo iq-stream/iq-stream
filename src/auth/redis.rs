@@ -26,9 +26,11 @@ impl RedisApps {
     ) -> Result<Self, String> {
         let client = redis::Client::open(url).map_err(|e| format!("APPS_REDIS_URL: {e}"))?;
         // Fails within seconds when Redis is unreachable at startup, rather than retrying for long.
+        // A command has no time limit of its own: the lookup's is the one that counts.
         let config = ConnectionManagerConfig::new()
             .set_number_of_retries(1)
-            .set_connection_timeout(Some(std::time::Duration::from_secs(2)));
+            .set_connection_timeout(Some(std::time::Duration::from_secs(2)))
+            .set_response_timeout(None);
         let connection = ConnectionManager::new_with_config(client, config)
             .await
             .map_err(|e| format!("APPS_REDIS_URL: {e}"))?;

@@ -44,11 +44,20 @@ impl DatabaseApps {
     }
 
     /// Why no row of the query can be read, when one of its columns has a type the driver does
-    /// not read. No app has a blank key, so the query's first run read no row: preparing it has
-    /// the driver go through its columns as it does for every row.
+    /// not read. No app has a blank key, so a run reads no row; preparing the query after it, on
+    /// the same connection, has the driver go through its columns as it does for every row. That
+    /// gives the statement the run kept, whose key is text as in every lookup: prepared anew,
+    /// PostgreSQL types the key after what it is compared to, and the driver, refusing a key
+    /// compared with a `char(n)` column, would stop before the columns.
     async fn unreadable_column(&self, mysql: bool) -> Option<sqlx::Error> {
-        let query = sqlx::AssertSqlSafe(self.query.as_str()).into_sql_str();
-        match self.pool.prepare(query).await {
+        let query = || sqlx::AssertSqlSafe(self.query.as_str());
+        let mut connection = self.pool.acquire().await.ok()?;
+        sqlx::query(query())
+            .bind("")
+            .execute(&mut *connection)
+            .await
+            .ok()?;
+        match connection.prepare(query().into_sql_str()).await {
             Err(error @ sqlx::Error::ColumnDecode { .. }) => Some(error),
             // From PostgreSQL's driver this is about the key parameter's type, which no row needs.
             Err(error @ sqlx::Error::AnyDriverError(_)) if mysql => Some(error),

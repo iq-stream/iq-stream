@@ -120,8 +120,8 @@ struct Entries {
 struct Entry {
     at: Instant,
     record: Option<AppRecord>,
-    /// When a background refresh last started.
-    tried: Instant,
+    /// When a background refresh last started, if one did since the answer.
+    tried: Option<Instant>,
 }
 
 impl Apps {
@@ -246,8 +246,11 @@ impl Cached {
         if age >= self.ttl + self.stale || (stale && entry.record.is_none()) {
             return None;
         }
-        if stale && entry.tried.elapsed() >= Duration::from_secs(1) {
-            entry.tried = Instant::now();
+        let refreshed_lately = entry
+            .tried
+            .is_some_and(|tried| tried.elapsed() < Duration::from_secs(1));
+        if stale && !refreshed_lately {
+            entry.tried = Some(Instant::now());
             let (cached, key) = (self.clone(), app_key.to_owned());
             tokio::spawn(async move { cached.lookup(&key, Instant::now() + LOOKUP_TIMEOUT).await });
         }
@@ -304,7 +307,7 @@ impl Cached {
             Entry {
                 at: now,
                 record: record.clone(),
-                tried: now,
+                tried: None,
             },
         );
     }
