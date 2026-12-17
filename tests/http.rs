@@ -342,8 +342,11 @@ async fn a_head_sent_a_byte_a_second_is_cut_30_seconds_after_it_began() {
             conn.write_all(b"a").await.unwrap();
         }
         let closed = start.elapsed();
+        // The paused clock jumps to the next timer whenever the runtime waits on the kernel to
+        // hand over the connection, a byte or the close, so the close is seen some seconds after
+        // the server's 30 and never before. A head whose bytes kept it open would reach 60.
         assert!(
-            (Duration::from_secs(29)..=Duration::from_secs(31)).contains(&closed),
+            (Duration::from_secs(30)..Duration::from_secs(40)).contains(&closed),
             "{method} closed after {closed:?}"
         );
     }
